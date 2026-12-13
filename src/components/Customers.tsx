@@ -1,16 +1,19 @@
 import React, { useState, useEffect } from 'react';
-import { Plus, Edit2, Trash2, X, Milk, Phone, MapPin, User, CreditCard, Landmark } from 'lucide-react';
+import { Plus, Edit2, Trash2, X, Milk, Phone, MapPin, User, CreditCard, Landmark, ShieldAlert, CheckCircle2, History } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Customer } from '../types';
 import MilkEntries from './MilkEntries';
 import SearchBar from './SearchBar';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { CardGridSkeleton, TableSkeleton } from './Skeleton';
+import { normalizeSearchText } from '../utils/search';
+import { useTranslation } from '../i18n';
 
 interface CustomersProps {
   vendorId?: string;
   isVendor?: boolean;
   readOnly?: boolean;
+  isAdmin?: boolean;
 }
 
 const getAuthHeaders = (): Record<string, string> => {
@@ -18,14 +21,38 @@ const getAuthHeaders = (): Record<string, string> => {
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
-export default function Customers({ vendorId, isVendor, readOnly = false }: CustomersProps) {
+function CustomerStatusBadge({ customer }: { customer: Customer }) {
+  const { t } = useTranslation();
+  if (customer.status === 'deactivated') {
+    return <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-rose-700">{t('deactivatedStatus')}</span>;
+  }
+  if (customer.reactivated_at) {
+    return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('reactivatedStatus')}</span>;
+  }
+  return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('activeStatus')}</span>;
+}
+
+export default function Customers({ vendorId, isVendor, readOnly = false, isAdmin = false }: CustomersProps) {
+  const { t } = useTranslation();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [vendorOverview, setVendorOverview] = useState<any[] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [historyCustomerId, setHistoryCustomerId] = useState<string | null>(null);
   const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [statusChangeCustomer, setStatusChangeCustomer] = useState<Customer | null>(null);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
+  const [statusChangeError, setStatusChangeError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'deactivated'>('all');
+  const [historyCustomer, setHistoryCustomer] = useState<Customer | null>(null);
+  const [statusHistory, setStatusHistory] = useState<Array<{
+    id: number;
+    previous_status: string;
+    new_status: string;
+    changed_at: string;
+    changed_by: string;
+  }>>([]);
   const debouncedSearch = useDebouncedValue(search, 400);
 
   const [formData, setFormData] = useState({
@@ -53,9 +80,8 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
         })
         .catch(() => setVendorOverview([]))
         .finally(() => setIsLoading(false));
-    } else {
-      fetchCustomers();
     }
+    fetchCustomers();
   }, [vendorId, readOnly]);
 
   const fetchCustomers = () => {
@@ -100,16 +126,85 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
     fetchCustomers();
   };
 
-  const filteredCustomers = customers.filter(c => 
-    c.name.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
-    c.id.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
-    c.phone.includes(debouncedSearch)
-  );
+  const handleStatusChange = (customer: Customer) => {
+    if (!isVendor) return;
+    setStatusChangeError(null);
+    setStatusChangeCustomer(customer);
+  };
 
-  const filteredVendors = (vendorOverview || []).filter((v: any) =>
-    v.name.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
-    String(v.username || '').toLowerCase().includes(debouncedSearch.toLowerCase())
-  );
+  const confirmStatusChange = async () => {
+    if (!isVendor || !statusChangeCustomer || isUpdatingStatus) return;
+    const customer = statusChangeCustomer;
+    const isDeactivated = customer.status === 'deactivated';
+    const nextStatus = isDeactivated ? 'active' : 'deactivated';
+    setIsUpdatingStatus(true);
+    try {
+      const response = await fetch(`/api/customers/${customer.id}/status`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      const responseText = await response.text();
+      let result: { message?: string };
+      try {
+        result = JSON.parse(responseText);
+      } catch {
+        const isHtmlResponse = /^\s*<(?:!doctype|html)/i.test(responseText);
+        throw new Error(isHtmlResponse
+          ? 'The profile status API is unavailable. Restart the DairyFlow server or deploy the latest backend, then try again.'
+          : 'The server returned an invalid response. Please try again.');
+      }
+      if (!response.ok) throw new Error(result?.message || 'Unable to update customer status.');
+      setStatusChangeCustomer(null);
+      setStatusChangeError(null);
+      await fetchCustomers();
+    } catch (error) {
+      console.error('[Customers] Profile status update failed:', error);
+      setStatusChangeError(error instanceof Error ? error.message : 'Unable to update customer status.');
+    } finally {
+      setIsUpdatingStatus(false);
+    }
+  };
+
+  const openStatusHistory = async (customer: Customer) => {
+    if (!isVendor) return;
+    setHistoryCustomer(customer);
+    setStatusHistory([]);
+    try {
+      const response = await fetch(`/api/customers/${customer.id}/status-history`, { headers: getAuthHeaders() });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data?.message || 'Unable to load status history.');
+      setStatusHistory(Array.isArray(data) ? data : []);
+    } catch (error) {
+      console.error('[Customers] Status history load failed:', error);
+      window.alert(error instanceof Error ? error.message : 'Unable to load status history.');
+      setHistoryCustomer(null);
+    }
+  };
+
+  const searchTerm = normalizeSearchText(debouncedSearch);
+  const activeCount = customers.filter((customer) => customer.status !== 'deactivated').length;
+  const deactivatedCount = customers.length - activeCount;
+  const filteredCustomers = customers.filter(c => {
+    if (!c || typeof c !== 'object') return false;
+    if (statusFilter === 'active' && c.status === 'deactivated') return false;
+    if (statusFilter === 'deactivated' && c.status !== 'deactivated') return false;
+    if (!searchTerm) return true;
+    return (
+      normalizeSearchText(c.name).includes(searchTerm) ||
+      normalizeSearchText(c.id).includes(searchTerm) ||
+      normalizeSearchText(c.phone).includes(searchTerm)
+    );
+  });
+
+  const filteredVendors = (vendorOverview || []).filter((v: any) => {
+    if (!v || typeof v !== 'object') return false;
+    if (!searchTerm) return true;
+    return (
+      normalizeSearchText(v.name).includes(searchTerm) ||
+      normalizeSearchText(v.username).includes(searchTerm)
+    );
+  });
 
   return (
     <div className="space-y-4 md:space-y-6">
@@ -147,8 +242,8 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
         readOnly ? <CardGridSkeleton count={3} /> : <TableSkeleton rows={6} cols={4} />
       ) : (
         <>
-          {/* If admin (readOnly) show vendor-wise farmer counts, else show customers list */}
-          {readOnly ? (
+          {/* Preserve the admin's vendor overview while also exposing customer status controls. */}
+          {readOnly && (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {(filteredVendors.length === 0) ? (
             <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center col-span-full">
@@ -174,8 +269,30 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
             ))
           )}
         </div>
-      ) : (
+          )}
+          {(!readOnly || isAdmin) && (
         <>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+            {([
+              { filter: 'all', label: 'allCustomers', count: customers.length, active: 'border-slate-300 bg-slate-50' },
+              { filter: 'active', label: 'activeCustomers', count: activeCount, active: 'border-emerald-300 bg-emerald-50' },
+              { filter: 'deactivated', label: 'deactivatedCustomers', count: deactivatedCount, active: 'border-rose-300 bg-rose-50' },
+            ] as const).map(({ filter, label, count, active }) => (
+              <button
+                key={filter}
+                type="button"
+                onClick={() => setStatusFilter(filter)}
+                className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                  statusFilter === filter
+                    ? active
+                    : 'border-slate-100 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <span className="text-xs font-bold text-slate-600">{t(label)}</span>
+                <span className={`text-sm font-black ${filter === 'deactivated' ? 'text-rose-600' : filter === 'active' ? 'text-emerald-600' : 'text-slate-800'}`}>{count}</span>
+              </button>
+            ))}
+          </div>
           {/* Desktop/tablet table */}
           <div className="bg-white rounded-2xl shadow-soft border border-slate-100 overflow-hidden hidden sm:block">
             <div className="overflow-x-auto">
@@ -193,7 +310,10 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
                     <tr key={customer.id} className="hover:bg-slate-50 transition-colors group">
                       <td className="p-3 md:p-4 font-medium text-slate-900 text-sm leading-tight">
                         <div>
-                          <p className="font-bold text-slate-900">{customer.name}</p>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <p className="font-bold text-slate-900">{customer.name}</p>
+                            <CustomerStatusBadge customer={customer} />
+                          </div>
                           <p className="text-xs text-slate-400 md:hidden mt-0.5">{customer.phone}</p>
                         </div>
                       </td>
@@ -240,6 +360,27 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
                               </button>
                             </>
                           )}
+                          {isVendor && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleStatusChange(customer)}
+                                title={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
+                                aria-label={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
+                                className={`p-2 rounded-lg transition-colors touch-btn ${customer.status === 'deactivated' ? 'text-emerald-600 hover:bg-emerald-50' : 'text-rose-600 hover:bg-rose-50'}`}
+                              >
+                                {customer.status === 'deactivated' ? <CheckCircle2 size={15} /> : <ShieldAlert size={15} />}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openStatusHistory(customer)}
+                                title="Status History"
+                                className="p-2 text-slate-500 hover:bg-slate-100 rounded-lg transition-colors touch-btn"
+                              >
+                                <History size={15} />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -277,10 +418,13 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3 flex-1 min-w-0">
                     <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 font-black text-sm flex-shrink-0">
-                      {customer.name.charAt(0).toUpperCase()}
+                      {String(customer.name || '?').charAt(0).toUpperCase()}
                     </div>
                     <div className="min-w-0">
-                      <p className="font-bold text-slate-900 text-sm truncate">{customer.name}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="font-bold text-slate-900 text-sm truncate">{customer.name}</p>
+                        <CustomerStatusBadge customer={customer} />
+                      </div>
                       <div className="flex items-center gap-3 mt-0.5">
                         {customer.phone && (
                           <span className="text-[11px] text-slate-400 flex items-center gap-1">
@@ -328,6 +472,27 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
                           className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors touch-btn"
                         >
                           <Trash2 size={16} />
+                        </button>
+                      </>
+                    )}
+                    {isVendor && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => handleStatusChange(customer)}
+                          title={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
+                          aria-label={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
+                          className={`p-2 rounded-lg transition-colors touch-btn ${customer.status === 'deactivated' ? 'text-emerald-600 hover:bg-emerald-50' : 'text-rose-600 hover:bg-rose-50'}`}
+                        >
+                          {customer.status === 'deactivated' ? <CheckCircle2 size={16} /> : <ShieldAlert size={16} />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openStatusHistory(customer)}
+                          title="Status History"
+                          className="p-2 text-slate-500 hover:bg-slate-100 rounded-lg transition-colors touch-btn"
+                        >
+                          <History size={16} />
                         </button>
                       </>
                     )}
@@ -519,6 +684,76 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
         )}
       </AnimatePresence>
 
+      {statusChangeCustomer && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/50 p-4">
+          <motion.div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="customer-status-confirm-title"
+            aria-describedby="customer-status-confirm-message"
+            aria-busy={isUpdatingStatus}
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+          >
+            <div className="p-5 sm:p-6">
+              <div className="flex items-start gap-3">
+                <div className={`mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${
+                  statusChangeCustomer.status === 'deactivated'
+                    ? 'bg-emerald-50 text-emerald-600'
+                    : 'bg-rose-50 text-rose-600'
+                }`}>
+                  {statusChangeCustomer.status === 'deactivated' ? <CheckCircle2 size={21} /> : <ShieldAlert size={21} />}
+                </div>
+                <div>
+                  <h3 id="customer-status-confirm-title" className="text-base font-bold text-slate-900">
+                    {statusChangeCustomer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}?
+                  </h3>
+                  <p id="customer-status-confirm-message" className="mt-2 text-sm leading-6 text-slate-600">
+                    {t(statusChangeCustomer.status === 'deactivated' ? 'confirmReactivateProfile' : 'confirmDeactivateProfile')
+                      .replace('{name}', statusChangeCustomer.name)}
+                  </p>
+                </div>
+              </div>
+              {statusChangeError && (
+                <p role="alert" className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm font-medium text-rose-700">
+                  {statusChangeError}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50 p-4 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                disabled={isUpdatingStatus}
+                onClick={() => {
+                  setStatusChangeCustomer(null);
+                  setStatusChangeError(null);
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={isUpdatingStatus}
+                onClick={() => void confirmStatusChange()}
+                className={`rounded-xl px-4 py-2.5 text-sm font-bold text-white transition-colors disabled:cursor-wait disabled:opacity-60 ${
+                  statusChangeCustomer.status === 'deactivated'
+                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                    : 'bg-rose-600 hover:bg-rose-700'
+                }`}
+              >
+                {isUpdatingStatus
+                  ? 'Saving...'
+                  : statusChangeCustomer.status === 'deactivated'
+                    ? t('reactivateProfile')
+                    : t('deactivateProfile')}
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
+
       {/* History Modal */}
       {historyCustomerId && (
         <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-50 flex items-center justify-center p-2 sm:p-4">
@@ -553,6 +788,35 @@ export default function Customers({ vendorId, isVendor, readOnly = false }: Cust
               </button>
             </div>
           </motion.div>
+        </div>
+      )}
+      {historyCustomer && (
+        <div className="fixed inset-0 bg-black/50 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg max-h-[85vh] overflow-hidden flex flex-col">
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between">
+              <div>
+                <h3 className="font-bold text-slate-900">{t('profileStatusHistory')}</h3>
+                <p className="text-xs text-slate-500">{historyCustomer.name} · #{historyCustomer.id}</p>
+              </div>
+              <button type="button" onClick={() => setHistoryCustomer(null)} className="p-2 text-slate-400 hover:bg-slate-100 rounded-lg" aria-label="Close status history">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="overflow-y-auto p-4">
+              {statusHistory.length === 0 ? (
+                <p className="text-center text-sm text-slate-500 py-6">{t('noStatusChanges')}</p>
+              ) : statusHistory.map((event) => (
+                <div key={event.id} className="border-b border-slate-100 py-3 last:border-0">
+                  <p className="text-sm font-bold text-slate-800">
+                    {(event.previous_status === 'deactivated' ? t('deactivatedStatus') : t('activeStatus'))} → {(event.new_status === 'deactivated' ? t('deactivatedStatus') : t('activeStatus'))}
+                  </p>
+                  <p className="text-xs text-slate-500 mt-1">
+                    {new Date(event.changed_at).toLocaleString()} · by {event.changed_by}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -38,7 +38,9 @@ export default function Settings({ authData, onLogout, onNavigateTo, onProfileUp
   const [activeTab, setActiveTab] = useState<TabType>('profile');
   const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
   const [isTabLoading, setIsTabLoading] = useState(false);
+  const [isSigningOut, setIsSigningOut] = useState(false);
   const tabLoadingTimer = useRef<number | null>(null);
+  const logoutTimer = useRef<number | null>(null);
   const [language, setLanguage] = useState<string>(() => getStoredLanguage() || 'en');
   const { t, setLang } = useTranslation();
 
@@ -46,7 +48,19 @@ export default function Settings({ authData, onLogout, onNavigateTo, onProfileUp
     if (tabLoadingTimer.current !== null) {
       window.clearTimeout(tabLoadingTimer.current);
     }
+    if (logoutTimer.current !== null) {
+      window.clearTimeout(logoutTimer.current);
+    }
   }, []);
+
+  const handleSignOut = () => {
+    if (isSigningOut) return;
+    setIsSigningOut(true);
+    logoutTimer.current = window.setTimeout(() => {
+      logoutTimer.current = null;
+      onLogout();
+    }, 350);
+  };
 
   const tabs = [
     { id: 'profile' as TabType, label: t('profileInfo'), icon: User },
@@ -85,31 +99,27 @@ export default function Settings({ authData, onLogout, onNavigateTo, onProfileUp
           </div>
         </div>
 
-        <nav className="flex flex-row lg:flex-col flex-wrap gap-1.5 pb-2 lg:pb-0 scrollbar-none">
+        <nav className="grid grid-cols-3 gap-1.5 pb-2 lg:flex lg:flex-col lg:pb-0">
           {tabs.map((tab) => {
             const Icon = tab.icon;
             const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
+                disabled={isSigningOut}
                 onClick={() => {
-                  if (tab.id === 'logout') {
-                    setActiveTab('logout');
-                    setShowLogoutConfirm(true);
-                  } else {
-                    if (tabLoadingTimer.current !== null) {
-                      window.clearTimeout(tabLoadingTimer.current);
-                    }
-                    setIsTabLoading(true);
-                    setActiveTab(tab.id);
-                    setShowLogoutConfirm(false);
-                    tabLoadingTimer.current = window.setTimeout(() => {
-                      setIsTabLoading(false);
-                      tabLoadingTimer.current = null;
-                    }, 850);
+                  if (tabLoadingTimer.current !== null) {
+                    window.clearTimeout(tabLoadingTimer.current);
                   }
+                  setIsTabLoading(true);
+                  setActiveTab(tab.id);
+                  setShowLogoutConfirm(tab.id === 'logout');
+                  tabLoadingTimer.current = window.setTimeout(() => {
+                    setIsTabLoading(false);
+                    tabLoadingTimer.current = null;
+                  }, 850);
                 }}
-                className={`flex items-center gap-3 px-4 py-3.5 rounded-2xl font-bold text-sm transition-all lg:w-full relative group cursor-pointer ${
+                className={`flex min-h-12 items-center justify-center gap-2 rounded-2xl px-2 py-3 text-center text-xs font-bold transition-all sm:text-sm lg:min-h-0 lg:w-full lg:justify-start lg:gap-3 lg:px-4 lg:py-3.5 lg:text-left relative group cursor-pointer disabled:cursor-wait disabled:opacity-70 ${
                   tab.id === 'logout' && !isActive
                     ? 'text-rose-500 hover:bg-rose-50/60'
                     : isActive
@@ -384,16 +394,21 @@ export default function Settings({ authData, onLogout, onNavigateTo, onProfileUp
                   onClick={() => {
                     setActiveTab('profile');
                     setShowLogoutConfirm(false);
+                    setIsSigningOut(false);
                   }}
+                  disabled={isSigningOut}
                   className="flex-1 py-3 px-6 rounded-xl border border-slate-100 hover:bg-slate-50 font-bold text-sm text-slate-600 transition-colors cursor-pointer"
                 >
                   {t('cancelKeepActive')}
                 </button>
                 <button
-                  onClick={onLogout}
-                  className="flex-1 py-3 px-6 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm transition-colors shadow-lg shadow-rose-100 cursor-pointer"
+                  onClick={handleSignOut}
+                  disabled={isSigningOut}
+                  aria-busy={isSigningOut}
+                  className="flex flex-1 items-center justify-center gap-2 py-3 px-6 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm transition-colors shadow-lg shadow-rose-100 disabled:cursor-wait disabled:opacity-70"
                 >
-                  {t('confirmSignOut')}
+                  {isSigningOut && <Loader2 size={16} className="animate-spin" />}
+                  {isSigningOut ? t('signingOut') : t('confirmSignOut')}
                 </button>
               </div>
             </motion.div>
@@ -404,9 +419,9 @@ export default function Settings({ authData, onLogout, onNavigateTo, onProfileUp
         <div
           role="status"
           aria-live="polite"
-          className="absolute inset-0 z-30 flex items-center justify-center rounded-3xl bg-white/85 backdrop-blur-sm"
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-white/85 px-4 backdrop-blur-sm md:absolute md:inset-0 md:z-30 md:rounded-3xl"
         >
-          <div className="flex min-w-48 flex-col items-center gap-3 rounded-2xl border border-slate-100 bg-white px-8 py-6 shadow-xl">
+          <div className="flex w-full max-w-64 flex-col items-center gap-3 rounded-2xl border border-slate-100 bg-white px-6 py-6 shadow-xl sm:px-8">
             <Loader2 size={30} className="animate-spin text-emerald-600" />
             <span className="text-sm font-semibold text-slate-700">{t('loading')}</span>
           </div>

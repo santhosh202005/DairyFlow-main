@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Worker, WorkerSalarySummary } from '../types';
 import { useTranslation } from '../i18n';
 import { TableRowSkeleton } from './Skeleton';
+import { normalizeSearchText } from '../utils/search';
 
 interface WorkerManagementProps {
   vendorId?: string;
@@ -174,11 +175,16 @@ export default function WorkerManagement({ vendorId }: WorkerManagementProps) {
     else setSalaryMonth(m => m + 1);
   };
 
-  const filteredWorkers = workers.filter(w =>
-    w.name.toLowerCase().includes(search.toLowerCase()) ||
-    w.username.toLowerCase().includes(search.toLowerCase()) ||
-    (w.phone && w.phone.includes(search))
-  );
+  const searchTerm = normalizeSearchText(search);
+  const filteredWorkers = workers.filter(w => {
+    if (!w || typeof w !== 'object') return false;
+    if (!searchTerm) return true;
+    return (
+      normalizeSearchText(w.name).includes(searchTerm) ||
+      normalizeSearchText(w.username).includes(searchTerm) ||
+      normalizeSearchText(w.phone).includes(searchTerm)
+    );
+  });
 
   const totalPayable = salarySummaries.reduce((s, r) => s + r.final_salary, 0);
   const totalDeductions = salarySummaries.reduce((s, r) => s + r.salary_deduction, 0);

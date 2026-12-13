@@ -7,6 +7,7 @@ import { fileURLToPath } from "url";
 import fs from "fs";
 import nodemailer from "nodemailer";
 import { createHash, randomBytes, randomUUID } from "crypto";
+import { calculateMonthlyAdvanceBalance } from "./src/utils/advanceBalance";
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -19,26 +20,26 @@ const roundCurrency = (amount: number) => Math.round((amount + Number.EPSILON) *
 const isRemote = process.env.TURSO_DB_URL && (process.env.TURSO_DB_URL.startsWith("libsql://") || process.env.TURSO_DB_URL.startsWith("https://"));
 
 const dbConfig: any = {};
+const localDbPath = process.env.DB_PATH || "dairy.db";
+const localDbUrl = `file:${localDbPath}`;
+
+if (process.env.DB_PATH) {
+  const dir = path.dirname(process.env.DB_PATH);
+  if (!fs.existsSync(dir)) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+}
 
 if (isRemote) {
   // Use Embedded Replica in production (e.g. Render)
-  // Ensure the local folder path exists
-  if (process.env.DB_PATH) {
-    const dir = path.dirname(process.env.DB_PATH);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
-    }
-  }
-
-  const localPath = process.env.DB_PATH ? `file:${process.env.DB_PATH}` : "file:dairy.db";
-  dbConfig.url = localPath;
+  dbConfig.url = localDbUrl;
   dbConfig.syncUrl = process.env.TURSO_DB_URL;
   dbConfig.authToken = process.env.TURSO_DB_AUTH_TOKEN;
   dbConfig.syncInterval = 60000; // sync automatically every 60 seconds
-  console.log(`[Database] Initializing Turso Embedded Replica. Local path: ${localPath}, Syncing with: ${dbConfig.syncUrl}`);
+  console.log(`[Database] Initializing Turso Embedded Replica. Local path: ${localDbPath}, Syncing with: ${dbConfig.syncUrl}`);
 } else {
-  // Local development / local SQLite file
-  dbConfig.url = process.env.TURSO_DB_URL || "file:dairy.db";
+  // Use the persistent disk path when configured, even without a remote Turso URL.
+  dbConfig.url = process.env.TURSO_DB_URL || localDbUrl;
   console.log(`[Database] Initializing Local SQLite database: ${dbConfig.url}`);
 }
 
@@ -65,8 +66,6 @@ async function initDB() {
   try { await db.execute("ALTER TABLE milk_entries ADD COLUMN snf REAL DEFAULT 0"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN cattle_feed_reduction REAL DEFAULT 0"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN gender TEXT"); } catch (_) {}
-  try { await db.execute("ALTER TABLE customers ADD COLUMN otp TEXT"); } catch (_) {}
-  try { await db.execute("ALTER TABLE customers ADD COLUMN otp_expires_at INTEGER"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN vendor_id INTEGER REFERENCES vendors(id)"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN customer_code TEXT"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN profile_picture TEXT"); } catch (_) {}
@@ -77,11 +76,26 @@ async function initDB() {
   try { await db.execute("ALTER TABLE workers ADD COLUMN daily_wage REAL DEFAULT 0"); } catch (_) {}
   try { await db.execute("ALTER TABLE workers ADD COLUMN profile_picture TEXT"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN status TEXT DEFAULT 'active'"); } catch (_) {}
+  try { await db.execute("ALTER TABLE customers ADD COLUMN deactivated_at DATETIME"); } catch (_) {}
+  try { await db.execute("ALTER TABLE customers ADD COLUMN reactivated_at DATETIME"); } catch (_) {}
+  try { await db.execute("ALTER TABLE customers ADD COLUMN status_updated_by TEXT"); } catch (_) {}
   try { await db.execute("ALTER TABLE customers ADD COLUMN schedule TEXT DEFAULT 'both'"); } catch (_) {}
   try { await db.execute("ALTER TABLE vendors ADD COLUMN status TEXT DEFAULT 'active'"); } catch (_) {}
   try { await db.execute("ALTER TABLE vendors ADD COLUMN schedule TEXT DEFAULT 'both'"); } catch (_) {}
 
   await db.executeMultiple(`
+    CREATE TABLE IF NOT EXISTS customer_status_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL,
+      customer_name TEXT NOT NULL,
+      previous_status TEXT NOT NULL,
+      new_status TEXT NOT NULL,
+      changed_at DATETIME NOT NULL,
+      changed_by TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_customer_status_history_customer
+      ON customer_status_history(customer_id, changed_at DESC);
+
     CREATE TABLE IF NOT EXISTS vendors (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,
@@ -107,10 +121,11 @@ async function initDB() {
       gender TEXT,
       vendor_id INTEGER REFERENCES vendors(id),
       customer_code TEXT,
-      otp TEXT,
-      otp_expires_at INTEGER,
       profile_picture TEXT,
       status TEXT DEFAULT 'active',
+      deactivated_at DATETIME,
+      reactivated_at DATETIME,
+      status_updated_by TEXT,
       schedule TEXT DEFAULT 'both',
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
@@ -348,6 +363,8 @@ async function initDB() {
     CREATE INDEX IF NOT EXISTS idx_cattle_vaccinations_date ON cattle_vaccinations(vaccination_date);
   `);
 
+  await db.execute("UPDATE customers SET status = 'active' WHERE status IS NULL OR TRIM(status) = ''");
+
   const announcementSessionSchema = await db.execute(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'announcement_sessions'",
   );
@@ -534,6 +551,15 @@ async function startServer() {
       args: [tokenHash, role, userId, expiresAt],
     });
     return token;
+  };
+
+  const createOptionalAnnouncementSession = async (role: "vendor" | "customer" | "worker", userId: number) => {
+    try {
+      return await createAnnouncementSession(role, userId);
+    } catch (error) {
+      console.error(`[Auth] Could not create optional ${role} announcement session:`, error);
+      return undefined;
+    }
   };
 
   const requireAnnouncementSession = (requiredRole?: "vendor" | "customer" | "worker") =>
@@ -790,7 +816,7 @@ async function startServer() {
     const rawPass = (process.env.EMAIL_PASS || "").trim();
     const pass = rawPass.replace(/\s+/g, ""); // strip any spaces in app password
     if (!user || !pass || user.includes("your_") || pass.includes("your_")) {
-      console.warn(`[Email] EMAIL_USER or EMAIL_PASS not properly configured in .env (user=${user})`);
+      console.warn("[Email] EMAIL_USER or EMAIL_PASS is missing or still has a placeholder value.");
       return null;
     }
     return nodemailer.createTransport({
@@ -813,6 +839,95 @@ async function startServer() {
       }
     }
     throw lastErr;
+  };
+
+  const escapeEmailHtml = (value: unknown) =>
+    String(value ?? "").replace(/[&<>"']/g, character => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      "\"": "&quot;",
+      "'": "&#39;",
+    })[character] || character);
+
+  const sendVendorApprovalEmail = async (request: any, password?: string) => {
+    const transporter = createEmailTransporter();
+    if (!transporter) {
+      return {
+        status: "not_configured" as const,
+        message: "Vendor account is active, but email was not sent. Configure EMAIL_USER and EMAIL_PASS on the server.",
+      };
+    }
+
+    const senderUser = (process.env.EMAIL_USER || "").trim();
+    const vendorName = escapeEmailHtml(request.vendor_name);
+    const username = escapeEmailHtml(request.requested_username);
+    const credentialsHtml = password
+      ? `<div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 16px; margin: 20px 0;">
+          <p style="margin: 0 0 8px 0; font-weight: bold; color: #065f46;">Your Login Credentials:</p>
+          <p style="margin: 4px 0; color: #374151;"><strong>Username:</strong> ${username}</p>
+          <p style="margin: 4px 0; color: #374151;"><strong>Password:</strong> ${escapeEmailHtml(password)}</p>
+        </div>
+        <p style="color: #6b7280; font-size: 13px; margin-top: 20px;">Please change your password after your first login.</p>`
+      : `<p style="color: #374151;">Your account is active. Username: <strong>${username}</strong>.</p>
+        <p style="color: #6b7280; font-size: 13px;">For security, this reminder does not include a password. Contact the admin if you need help signing in.</p>`;
+    const credentialsText = password
+      ? `Username: ${request.requested_username}\nPassword: ${password}\nPlease change your password after your first login.`
+      : `Username: ${request.requested_username}\nFor security, this reminder does not include a password. Contact the admin if you need help signing in.`;
+
+    try {
+      const info = await sendMailWithRetry(transporter, {
+        from: `"DairyFlow" <${senderUser}>`,
+        to: request.email,
+        subject: "Your DairyFlow Vendor Account is Approved",
+        text: `Dear ${request.vendor_name},\n\nYour DairyFlow vendor account is approved.\n\n${credentialsText}\n\nBest regards,\nDairyFlow Team`,
+        html: `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background: #f9fafb; border-radius: 12px;">
+            <div style="background: #059669; padding: 24px; border-radius: 10px 10px 0 0; text-align: center;">
+              <h1 style="color: white; margin: 0; font-size: 24px;">DairyFlow</h1>
+              <p style="color: #d1fae5; margin: 8px 0 0 0; font-size: 14px;">Vendor Account Approved</p>
+            </div>
+            <div style="background: white; padding: 32px; border-radius: 0 0 10px 10px; border: 1px solid #e5e7eb;">
+              <h2 style="color: #111827; font-size: 20px; margin-top: 0;">Dear ${vendorName},</h2>
+              <p style="color: #374151; line-height: 1.6;">Your DairyFlow vendor account has been approved.</p>
+              ${credentialsHtml}
+              <p style="color: #6b7280; font-size: 13px;">If you have any questions, please contact the admin.</p>
+              <p style="color: #374151; margin-top: 24px;">Best regards,<br><strong>DairyFlow Team</strong></p>
+            </div>
+          </div>
+        `,
+      });
+      const acceptedRecipients = Array.isArray(info.accepted)
+        ? info.accepted.map((recipient: any) =>
+            typeof recipient === "string" ? recipient : recipient?.address
+          )
+        : [];
+      if (!acceptedRecipients.some((recipient: unknown) =>
+        typeof recipient === "string" && recipient.toLowerCase() === String(request.email).toLowerCase()
+      )) {
+        const error = new Error("Mail provider did not accept the vendor's email address.");
+        (error as any).code = "ERECIPIENT";
+        throw error;
+      }
+
+      console.log(`[VendorRequest] Approval email accepted by mail server for request ${request.id}.`);
+      return {
+        status: "sent" as const,
+        message: `Approval email accepted for delivery to ${request.email}. If it is not in the inbox, check spam or promotions.`,
+      };
+    } catch (error: any) {
+      console.error("[VendorRequest] Approval email delivery failed:", {
+        code: error?.code || "UNKNOWN",
+        responseCode: error?.responseCode || null,
+        command: error?.command || null,
+      });
+      const message = error?.code === "EAUTH"
+        ? "Vendor account is active, but Gmail rejected the SMTP credentials. Check EMAIL_USER and the Google App Password in server settings."
+        : error?.code === "ERECIPIENT" || error?.code === "EENVELOPE"
+          ? "Vendor account is active, but the mail server rejected the destination email address. Verify the vendor email."
+          : "Vendor account is active, but the email could not be accepted by the mail server. Check server email settings and try again.";
+      return { status: "failed" as const, message };
+    }
   };
 
 
@@ -898,6 +1013,30 @@ async function startServer() {
       return res.status(401).json({ success: false, message: "Unauthorized" });
     }
     next();
+  };
+
+  const requireVendor = async (req: any, res: any, next: any) => {
+    const match = /^Bearer vendor-token-(\d+)$/.exec(req.headers.authorization || "");
+    if (!match) {
+      return res.status(403).json({ success: false, message: "Vendor access required" });
+    }
+
+    try {
+      const result = await db.execute({
+        sql: "SELECT id, username, name FROM vendors WHERE id = ?",
+        args: [match[1]],
+      });
+      const vendor = result.rows[0] as Record<string, unknown> | undefined;
+      if (!vendor) {
+        return res.status(401).json({ success: false, message: "Unauthorized" });
+      }
+      req.vendorId = String(vendor.id);
+      req.vendorName = String(vendor.username || vendor.name || "Vendor");
+      next();
+    } catch (error) {
+      console.error("[CustomerStatus] Failed to validate vendor:", error);
+      return res.status(500).json({ success: false, message: "Unable to validate vendor access" });
+    }
   };
 
   app.get("/api/admin/vendor-message-recipients", requireAdmin, async (req: any, res) => {
@@ -1137,7 +1276,12 @@ async function startServer() {
       const result = await db.execute({ sql: "SELECT * FROM vendor_requests WHERE id = ?", args: [req.params.id] });
       const request = result.rows[0] as any;
       if (!request) return res.status(404).json({ success: false, message: "Request not found" });
-      if (request.status === "approved") return res.status(400).json({ success: false, message: "Request is already approved." });
+      if (request.status === "approved") {
+        return res.status(400).json({
+          success: false,
+          message: "Request is already approved. Use the resend email action if the vendor did not receive the message.",
+        });
+      }
 
       // Check username conflict
       const usernameCheck = await db.execute({ sql: "SELECT id FROM vendors WHERE username = ? COLLATE NOCASE", args: [request.requested_username] });
@@ -1160,57 +1304,52 @@ async function startServer() {
         args: [req.params.id],
       });
 
-      // Send approval email
-      let emailNotice = "";
-      try {
-        const transporter = createEmailTransporter();
-        if (transporter) {
-          const senderUser = (process.env.EMAIL_USER || "").trim();
-          await sendMailWithRetry(transporter, {
-            from: `"DairyFlow" <${senderUser}>`,
-            to: request.email,
-            subject: "🎉 Your DairyFlow Vendor Account is Approved!",
-            html: `
-              <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; background: #f9fafb; border-radius: 12px;">
-                <div style="background: #059669; padding: 24px; border-radius: 10px 10px 0 0; text-align: center;">
-                  <h1 style="color: white; margin: 0; font-size: 24px;">🐄 DairyFlow</h1>
-                  <p style="color: #d1fae5; margin: 8px 0 0 0; font-size: 14px;">Vendor Account Approved</p>
-                </div>
-                <div style="background: white; padding: 32px; border-radius: 0 0 10px 10px; border: 1px solid #e5e7eb;">
-                  <h2 style="color: #111827; font-size: 20px; margin-top: 0;">Dear ${request.vendor_name},</h2>
-                  <p style="color: #374151; line-height: 1.6;">Congratulations! Your vendor account has been <strong style="color: #059669;">approved</strong>. You can now log in to DairyFlow and start managing your dairy operations.</p>
-                  
-                  <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 16px; margin: 20px 0;">
-                    <p style="margin: 0 0 8px 0; font-weight: bold; color: #065f46;">Your Login Credentials:</p>
-                    <p style="margin: 4px 0; color: #374151;"><strong>Username:</strong> ${request.requested_username}</p>
-                    <p style="margin: 4px 0; color: #374151;"><strong>Password:</strong> ${defaultPassword}</p>
-                  </div>
-                  
-                  <p style="color: #6b7280; font-size: 13px; margin-top: 20px;">⚠️ Please change your password after your first login for security.</p>
-                  <p style="color: #6b7280; font-size: 13px;">If you have any questions, please contact the admin.</p>
-                  
-                  <p style="color: #374151; margin-top: 24px;">Best regards,<br><strong>DairyFlow Team</strong></p>
-                </div>
-              </div>
-            `,
-          });
-
-          console.log(`[VendorRequest] ✅ Approval email sent to: ${request.email}`);
-          emailNotice = `Approval email sent to ${request.email}.`;
-        } else {
-          console.warn("[VendorRequest] ⚠️ EMAIL_USER/EMAIL_PASS not configured. Skipping email.");
-          emailNotice = `(Note: Email was not sent because EMAIL_USER/EMAIL_PASS is not configured in .env)`;
-        }
-      } catch (emailErr: any) {
-        console.error("[VendorRequest] ❌ Email send error:", emailErr);
-        emailNotice = `(Warning: Account created, but email could not be delivered: ${emailErr.message || emailErr})`;
-      }
-
-      return res.json({ success: true, message: `Vendor account created for ${request.vendor_name}! ${emailNotice}` });
+      const email = await sendVendorApprovalEmail(request, defaultPassword);
+      return res.json({
+        success: true,
+        emailStatus: email.status,
+        message: `Vendor account created for ${request.vendor_name}. ${email.message}`,
+      });
 
     } catch (err) {
       console.error("[VendorRequest] Approve error:", err);
       return res.status(500).json({ success: false, message: "Internal server error" });
+    }
+  });
+
+  // PUT /api/admin/vendor-requests/:id/resend-email — retry delivery without creating a second account
+  app.put("/api/admin/vendor-requests/:id/resend-email", requireAdmin, async (req, res) => {
+    try {
+      const result = await db.execute({
+        sql: "SELECT * FROM vendor_requests WHERE id = ?",
+        args: [req.params.id],
+      });
+      const request = result.rows[0] as any;
+      if (!request) return res.status(404).json({ success: false, message: "Request not found" });
+      if (request.status !== "approved") {
+        return res.status(400).json({ success: false, message: "Only approved vendor requests can resend an email." });
+      }
+
+      const vendorResult = await db.execute({
+        sql: "SELECT password FROM vendors WHERE username = ? COLLATE NOCASE",
+        args: [request.requested_username],
+      });
+      const vendor = vendorResult.rows[0] as any;
+      if (!vendor) {
+        return res.status(404).json({ success: false, message: "Approved vendor account was not found." });
+      }
+
+      const defaultPassword = "vendor@123";
+      const password = vendor.password === defaultPassword ? defaultPassword : undefined;
+      const email = await sendVendorApprovalEmail(request, password);
+      return res.json({
+        success: email.status === "sent",
+        emailStatus: email.status,
+        message: email.message,
+      });
+    } catch (err) {
+      console.error("[VendorRequest] Resend approval email error:", err);
+      return res.status(500).json({ success: false, message: "Unable to resend the approval email." });
     }
   });
 
@@ -1296,7 +1435,7 @@ async function startServer() {
         return res.json({
           success: true,
           token: `vendor-token-${vendor.id}`,
-          announcementSessionToken: await createAnnouncementSession("vendor", Number(vendor.id)),
+          announcementSessionToken: await createOptionalAnnouncementSession("vendor", Number(vendor.id)),
           role: "vendor",
           vendorId: vendor.id,
           vendorName: vendor.name,
@@ -1337,7 +1476,7 @@ async function startServer() {
         return res.json({
           success: true,
           token: `vendor-token-${vendor.id}`,
-          announcementSessionToken: await createAnnouncementSession("vendor", Number(vendor.id)),
+          announcementSessionToken: await createOptionalAnnouncementSession("vendor", Number(vendor.id)),
           role: "vendor",
           vendorId: vendor.id,
           vendorName: vendor.name,
@@ -1365,7 +1504,7 @@ async function startServer() {
         return res.json({
           success: true,
           token: `worker-token-${worker.id}`,
-          announcementSessionToken: await createAnnouncementSession("worker", Number(worker.id)),
+          announcementSessionToken: await createOptionalAnnouncementSession("worker", Number(worker.id)),
           role: "worker",
           workerId: worker.id,
           workerName: worker.name,
@@ -1399,7 +1538,7 @@ async function startServer() {
         return res.json({
           success: true,
           token: `customer-token-${customer.id}`,
-          announcementSessionToken: await createAnnouncementSession("customer", Number(customer.id)),
+          announcementSessionToken: await createOptionalAnnouncementSession("customer", Number(customer.id)),
           role: "customer",
           customerId: customer.id,
           customerName: customer.name,
@@ -1408,6 +1547,7 @@ async function startServer() {
           customerPhone: customer.phone,
           customerAddress: customer.address,
           customerGender: customer.gender || 'male',
+          customerStatus: customer.status || 'active',
           profilePicture: (customer as any).profile_picture || null,
           vendorId: (customer as any).vendor_id,
           vendorName: (customer as any).vendor_name || null,
@@ -1510,6 +1650,7 @@ async function startServer() {
             customerPhone: customer.phone,
             customerAddress: customer.address,
             customerGender: customer.gender || 'male',
+            customerStatus: customer.status || 'active',
             profilePicture: customer.profile_picture || null,
             vendorId: customer.vendor_id,
             vendorName: customer.vendor_name || null,
@@ -2014,167 +2155,61 @@ async function startServer() {
     }
   });
 
-  // ─── OTP ────────────────────────────────────────────────────────────────────
-  app.post("/api/request-otp", async (req, res) => {
-    const { phone } = req.body;
-    if (!phone) return res.status(400).json({ success: false, message: "Phone number is required" });
-
-    // Validate: must be a 10-digit Indian mobile number
-    const cleanPhone = phone.replace(/\D/g, "").slice(-10);
-    if (cleanPhone.length !== 10) {
-      return res.status(400).json({ success: false, message: "Enter a valid 10-digit phone number" });
-    }
-
-    const result = await db.execute({ sql: "SELECT * FROM customers WHERE phone = ?", args: [cleanPhone] });
-    if (!result.rows[0]) {
-      return res.status(404).json({ success: false, message: "No customer found with this phone number" });
-    }
-
-    const otp = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = Date.now() + 5 * 60 * 1000;
-    await db.execute({
-      sql: "UPDATE customers SET otp = ?, otp_expires_at = ? WHERE phone = ?",
-      args: [otp, expiresAt, cleanPhone]
-    });
-
-    const apiKey = process.env.FAST2SMS_API_KEY;
-    if (apiKey && apiKey !== "your_fast2sms_api_key_here") {
-      // Send real SMS via Fast2SMS (detect DLT vs Quick route)
-      try {
-        const dltSenderId = process.env.FAST2SMS_DLT_SENDER_ID;
-        const dltTemplateId = process.env.FAST2SMS_DLT_TEMPLATE_ID;
-
-        const bodyPayload: any = {
-          numbers: cleanPhone
-        };
-
-        if (dltSenderId && dltTemplateId) {
-          bodyPayload.route = "dlt";
-          bodyPayload.sender_id = dltSenderId;
-          bodyPayload.message = dltTemplateId;
-          bodyPayload.template_id = dltTemplateId;
-          bodyPayload.variables_values = otp;
-        } else {
-          bodyPayload.route = "q";
-          bodyPayload.message = `Your DairyFlow Verification OTP is ${otp}. Valid for 5 minutes.`;
-          bodyPayload.language = "english";
-        }
-
-        const smsRes = await fetch("https://www.fast2sms.com/dev/bulkV2", {
-          method: "POST",
-          headers: { authorization: apiKey, "Content-Type": "application/json" },
-          body: JSON.stringify(bodyPayload),
-        });
-        const smsData = await smsRes.json() as any;
-        console.log(`[OTP] Fast2SMS response for ${cleanPhone}:`, JSON.stringify(smsData));
-        if (smsData.return === true) {
-          console.log(`[OTP] SMS sent to ${cleanPhone}`);
-          return res.json({ success: true, message: "OTP sent to your registered mobile number" });
-        } else {
-          console.error(`[OTP] Fast2SMS error:`, smsData);
-          console.log(`[OTP] FALLBACK OTP for ${cleanPhone}: ${otp}`);
-          const message = process.env.NODE_ENV !== "production"
-            ? `OTP sent (Dev mode: OTP is ${otp})`
-            : "OTP sent (check server console if SMS fails)";
-          return res.json({ success: true, message });
-        }
-      } catch (smsErr) {
-        console.error("[OTP] SMS send failed:", smsErr);
-        console.log(`[OTP] FALLBACK OTP for ${cleanPhone}: ${otp}`);
-        const message = process.env.NODE_ENV !== "production"
-          ? `OTP sent (Dev mode: OTP is ${otp})`
-          : "OTP sent (check server console if SMS fails)";
-        return res.json({ success: true, message });
-      }
-    } else {
-      // Dev mode — no API key configured
-      console.log(`\n[OTP] ⚠️  No FAST2SMS_API_KEY set. OTP for ${cleanPhone}: ${otp}\n`);
-      return res.json({ success: true, message: `Dev mode: OTP is ${otp}` });
-    }
-  });
-
-  app.post("/api/verify-otp", async (req, res) => {
-    const { phone, otp } = req.body;
-    const cleanPhone = (phone || "").replace(/\D/g, "").slice(-10);
-
-    const result = await db.execute({ sql: "SELECT * FROM customers WHERE phone = ?", args: [cleanPhone] });
-    const customer = result.rows[0] as any;
-    if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
-
-    if (!customer.otp || customer.otp !== otp || !customer.otp_expires_at || customer.otp_expires_at < Date.now()) {
-      return res.status(400).json({ success: false, message: "Invalid or expired OTP" });
-    }
-
-    // Clear OTP from DB
-    await db.execute({
-      sql: "UPDATE customers SET otp = NULL, otp_expires_at = NULL WHERE id = ?",
-      args: [customer.id]
-    });
-
-    res.json({
-      success: true,
-      token: `customer-token-${customer.id}`,
-      role: "customer",
-      customerId: customer.id,
-      customerName: customer.name,
-      defaultRate: customer.default_rate,
-      customerPhone: customer.phone,
-      customerAddress: customer.address,
-      customerGender: customer.gender || 'male',
-    });
-  });
-
-  app.post("/api/reset-password", async (req, res) => {
-    const { phone, otp, newPassword } = req.body;
-    if (!phone || !otp || !newPassword) {
-      return res.status(400).json({ success: false, message: "Phone number, OTP, and new password are required" });
-    }
-
-    const cleanPhone = phone.replace(/\D/g, "").slice(-10);
-    const result = await db.execute({ sql: "SELECT * FROM customers WHERE phone = ?", args: [cleanPhone] });
-    const customer = result.rows[0] as any;
-    if (!customer) {
-      return res.status(404).json({ success: false, message: "No customer found with this phone number" });
-    }
-
-    if (!customer.otp || customer.otp !== otp || !customer.otp_expires_at || customer.otp_expires_at < Date.now()) {
-      return res.status(400).json({ success: false, message: "Invalid or expired OTP" });
+  app.post("/api/verify-customer-username", async (req, res) => {
+    const username = typeof req.body?.username === "string" ? req.body.username.trim() : "";
+    if (!username) {
+      return res.status(400).json({ success: false, message: "Customer username is required" });
     }
 
     try {
-      await db.execute({
-        sql: "UPDATE customers SET password = ?, otp = NULL, otp_expires_at = NULL WHERE id = ?",
-        args: [newPassword, customer.id],
+      const result = await db.execute({
+        sql: "SELECT id FROM customers WHERE username = ? COLLATE NOCASE",
+        args: [username],
       });
-      res.json({ success: true, message: "Password reset successfully" });
+      if (!result.rows[0]) {
+        return res.status(404).json({ success: false, message: "No customer account found with this username" });
+      }
+      return res.json({ success: true, message: "Username verified. You can set a new password." });
     } catch (err) {
-      console.error("[ResetPassword] DB error:", err);
-      res.status(500).json({ success: false, message: "Server error" });
+      console.error("[CustomerUsernameVerification] DB error:", err);
+      return res.status(500).json({ success: false, message: "Unable to verify customer username" });
     }
   });
 
-  // ─── DIRECT PASSWORD RESET (Vendor / Worker — local system, no OTP) ──────────
+  // ─── DIRECT PASSWORD RESET (no OTP) ────────────────────────────────────────
   app.post("/api/reset-password-direct", async (req, res) => {
     const { role, username, newPassword } = req.body;
-    if (!role || !username || !newPassword) {
+    if (
+      typeof role !== "string" ||
+      typeof username !== "string" ||
+      !username.trim() ||
+      typeof newPassword !== "string" ||
+      !newPassword
+    ) {
       return res.status(400).json({ success: false, message: "Role, username, and new password are required" });
     }
     if (newPassword.length < 4) {
       return res.status(400).json({ success: false, message: "Password must be at least 4 characters" });
     }
+    const cleanUsername = username.trim();
     try {
       if (role === "vendor") {
-        const result = await db.execute({ sql: "SELECT id FROM vendors WHERE username = ? COLLATE NOCASE", args: [username] });
+        const result = await db.execute({ sql: "SELECT id FROM vendors WHERE username = ? COLLATE NOCASE", args: [cleanUsername] });
         if (!result.rows[0]) return res.status(404).json({ success: false, message: "No vendor account found with this username" });
-        await db.execute({ sql: "UPDATE vendors SET password = ? WHERE username = ? COLLATE NOCASE", args: [newPassword, username] });
+        await db.execute({ sql: "UPDATE vendors SET password = ? WHERE username = ? COLLATE NOCASE", args: [newPassword, cleanUsername] });
         return res.json({ success: true, message: "Vendor password reset successfully" });
       } else if (role === "worker") {
-        const result = await db.execute({ sql: "SELECT id FROM workers WHERE username = ? COLLATE NOCASE", args: [username] });
+        const result = await db.execute({ sql: "SELECT id FROM workers WHERE username = ? COLLATE NOCASE", args: [cleanUsername] });
         if (!result.rows[0]) return res.status(404).json({ success: false, message: "No worker account found with this username" });
-        await db.execute({ sql: "UPDATE workers SET password = ? WHERE username = ? COLLATE NOCASE", args: [newPassword, username] });
+        await db.execute({ sql: "UPDATE workers SET password = ? WHERE username = ? COLLATE NOCASE", args: [newPassword, cleanUsername] });
         return res.json({ success: true, message: "Worker password reset successfully" });
+      } else if (role === "customer") {
+        const result = await db.execute({ sql: "SELECT id FROM customers WHERE username = ? COLLATE NOCASE", args: [cleanUsername] });
+        if (!result.rows[0]) return res.status(404).json({ success: false, message: "No customer account found with this username" });
+        await db.execute({ sql: "UPDATE customers SET password = ? WHERE username = ? COLLATE NOCASE", args: [newPassword, cleanUsername] });
+        return res.json({ success: true, message: "Customer password reset successfully" });
       } else {
-        return res.status(400).json({ success: false, message: "Only vendor and worker accounts support direct reset" });
+        return res.status(400).json({ success: false, message: "Unsupported account type for direct reset" });
       }
     } catch (err) {
       console.error("[ResetPasswordDirect] DB error:", err);
@@ -2262,6 +2297,18 @@ async function startServer() {
     const today = new Date().toISOString().split("T")[0];
     const vendorStats = await db.execute({
       sql: `SELECT v.id, v.name, v.phone,
+              (SELECT vr.id
+               FROM vendor_requests vr
+               WHERE vr.requested_username = v.username COLLATE NOCASE
+                 AND vr.status = 'approved'
+               ORDER BY vr.reviewed_at DESC, vr.id DESC
+               LIMIT 1) as approved_request_id,
+              (SELECT vr.email
+               FROM vendor_requests vr
+               WHERE vr.requested_username = v.username COLLATE NOCASE
+                 AND vr.status = 'approved'
+               ORDER BY vr.reviewed_at DESC, vr.id DESC
+               LIMIT 1) as approved_request_email,
               COUNT(DISTINCT c.id) as customer_count,
               COALESCE(SUM(CASE WHEN e.date = ? THEN e.liters ELSE 0 END), 0) as today_supply
             FROM vendors v
@@ -2307,6 +2354,88 @@ async function startServer() {
     sql += " ORDER BY customer_code ASC, name ASC";
     const result = await db.execute({ sql, args });
     res.json(result.rows);
+  });
+
+  app.put("/api/customers/:id/status", requireVendor, async (req: any, res: any) => {
+    const customerId = Number(req.params.id);
+    const requestedStatus = req.body?.status;
+    if (!Number.isInteger(customerId) || customerId < 1) {
+      return res.status(400).json({ success: false, message: "Invalid customer ID" });
+    }
+    if (requestedStatus !== "active" && requestedStatus !== "deactivated") {
+      return res.status(400).json({ success: false, message: "Status must be active or deactivated" });
+    }
+
+    try {
+      const customerResult = await db.execute({
+        sql: "SELECT id, name, COALESCE(status, 'active') AS status FROM customers WHERE id = ? AND vendor_id = ?",
+        args: [customerId, req.vendorId],
+      });
+      const customer = customerResult.rows[0] as Record<string, unknown> | undefined;
+      if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
+
+      const previousStatus = String(customer.status);
+      if (previousStatus === requestedStatus) {
+        return res.json({ success: true, status: previousStatus, changed: false });
+      }
+
+      const changedAt = new Date().toISOString();
+      const changedBy = req.vendorName;
+      const statements = [
+        {
+          sql: `UPDATE customers
+                SET status = ?,
+                    deactivated_at = CASE WHEN ? = 'deactivated' THEN ? ELSE deactivated_at END,
+                    reactivated_at = CASE WHEN ? = 'active' THEN ? ELSE reactivated_at END,
+                    status_updated_by = ?
+                WHERE id = ?`,
+          args: [requestedStatus, requestedStatus, changedAt, requestedStatus, changedAt, changedBy, customerId],
+        },
+        {
+          sql: `INSERT INTO customer_status_history
+                  (customer_id, customer_name, previous_status, new_status, changed_at, changed_by)
+                VALUES (?, ?, ?, ?, ?, ?)`,
+          args: [customerId, String(customer.name), previousStatus, requestedStatus, changedAt, changedBy],
+        },
+      ];
+      await db.batch(statements, "write");
+      return res.json({
+        success: true,
+        status: requestedStatus,
+        changed: true,
+        reactivatedAt: requestedStatus === "active" ? changedAt : undefined,
+      });
+    } catch (error) {
+      console.error("[CustomerStatus] Failed to update profile status:", error);
+      return res.status(500).json({ success: false, message: "Unable to update customer status" });
+    }
+  });
+
+  app.get("/api/customers/:id/status-history", requireVendor, async (req: any, res: any) => {
+    const customerId = Number(req.params.id);
+    if (!Number.isInteger(customerId) || customerId < 1) {
+      return res.status(400).json({ success: false, message: "Invalid customer ID" });
+    }
+    try {
+      const customerResult = await db.execute({
+        sql: "SELECT id FROM customers WHERE id = ? AND vendor_id = ?",
+        args: [customerId, req.vendorId],
+      });
+      if (!customerResult.rows[0]) {
+        return res.status(404).json({ success: false, message: "Customer not found" });
+      }
+      const result = await db.execute({
+        sql: `SELECT id, customer_id, customer_name, previous_status, new_status, changed_at, changed_by
+              FROM customer_status_history
+              WHERE customer_id = ?
+              ORDER BY changed_at DESC, id DESC`,
+        args: [customerId],
+      });
+      return res.json(result.rows);
+    } catch (error) {
+      console.error("[CustomerStatus] Failed to load status history:", error);
+      return res.status(500).json({ success: false, message: "Unable to load status history" });
+    }
   });
 
   // Helper: generate next customer_code (DF-001 format)
@@ -2623,13 +2752,6 @@ async function startServer() {
 
   app.post("/api/entries", async (req, res) => {
     const { customer_id, date, shift, liters, rate: customRate, worker_id: bodyWorkerId } = req.body;
-    let rate = customRate;
-    if (rate === undefined || rate === null) {
-      const r = await db.execute({ sql: "SELECT default_rate FROM customers WHERE id = ?", args: [customer_id] });
-      rate = (r.rows[0]?.default_rate as number) || 30;
-    }
-    const amount = roundCurrency(liters * rate);
-
     // Track which worker is recording the entry
     const authHeader = req.headers.authorization;
     let worker_id: number | null = bodyWorkerId ? parseInt(bodyWorkerId) : null;
@@ -2641,10 +2763,38 @@ async function startServer() {
     }
 
     try {
-      const result = await db.execute({
-        sql: "INSERT INTO milk_entries (customer_id, date, shift, liters, rate, amount, worker_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        args: [customer_id, date, shift || "AM", liters, rate, amount, worker_id],
+      const customerResult = await db.execute({
+        sql: "SELECT default_rate, COALESCE(status, 'active') AS status FROM customers WHERE id = ?",
+        args: [customer_id],
       });
+      const customer = customerResult.rows[0] as Record<string, unknown> | undefined;
+      if (!customer) return res.status(404).json({ success: false, message: "Customer not found" });
+      if (customer.status !== "active") {
+        return res.status(403).json({
+          success: false,
+          message: "Milk entry is not allowed. This customer profile is deactivated.",
+        });
+      }
+
+      const rate = customRate === undefined || customRate === null
+        ? Number(customer.default_rate) || 30
+        : Number(customRate);
+      const amount = roundCurrency(Number(liters) * rate);
+      const result = await db.execute({
+        sql: `INSERT INTO milk_entries (customer_id, date, shift, liters, rate, amount, worker_id)
+              SELECT ?, ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (
+                SELECT 1 FROM customers
+                WHERE id = ? AND (status IS NULL OR status = 'active')
+              )`,
+        args: [customer_id, date, shift || "AM", liters, rate, amount, worker_id, customer_id],
+      });
+      if (result.rowsAffected === 0) {
+        return res.status(403).json({
+          success: false,
+          message: "Milk entry is not allowed. This customer profile is deactivated.",
+        });
+      }
       res.json({ id: result.lastInsertRowid !== undefined ? Number(result.lastInsertRowid) : null });
     } catch (err: any) {
       if (err.message?.includes("UNIQUE")) return res.status(400).json({ success: false, message: `Entry already exists for ${shift} on ${date}` });
@@ -2666,6 +2816,12 @@ async function startServer() {
   const getPastDateIST = (daysAgo: number, baseDateStr: string): string => {
     const [y, m, d] = baseDateStr.split("-").map(Number);
     const dt = new Date(Date.UTC(y, m - 1, d - daysAgo));
+    return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+  };
+
+  const getNextDateIST = (baseDateStr: string): string => {
+    const [y, m, d] = baseDateStr.split("-").map(Number);
+    const dt = new Date(Date.UTC(y, m - 1, d + 1));
     return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
   };
 
@@ -2746,15 +2902,19 @@ async function startServer() {
       const todayIST = getISTDateString();
       const yesterdayIST = getPastDateIST(1, todayIST);
 
-      // Lookback window: default 3 months (covers current month + previous 3 months)
+      // Regular alerts cover the current month only; historical requests retain their lookback.
       const monthsBack = Math.min(12, Math.max(1, parseInt(String(req.query.months || "3"), 10) || 3));
       const [curYear, curMonth] = todayIST.split("-").map(Number);
       const startOfLookback = new Date(Date.UTC(curYear, (curMonth - 1) - monthsBack, 1));
       const defaultLookbackStart = `${startOfLookback.getUTCFullYear()}-${String(startOfLookback.getUTCMonth() + 1).padStart(2, "0")}-01`;
+      const currentMonthStart = `${curYear}-${String(curMonth).padStart(2, "0")}-01`;
+      const isHistoricalRequest = req.path === "/api/missing-entries/historical";
 
-      const requestedStart = typeof req.query.startDate === "string" && req.query.startDate.match(/^\d{4}-\d{2}-\d{2}$/)
-        ? req.query.startDate
-        : defaultLookbackStart;
+      const requestedStart = isHistoricalRequest
+        ? typeof req.query.startDate === "string" && req.query.startDate.match(/^\d{4}-\d{2}-\d{2}$/)
+          ? req.query.startDate
+          : defaultLookbackStart
+        : currentMonthStart;
 
       // ── CUSTOMER FLOW ──
       if (role === "customer") {
@@ -2763,7 +2923,7 @@ async function startServer() {
         }
 
         const cRes = await db.execute({
-          sql: "SELECT id, name, status, schedule, created_at FROM customers WHERE id = ?",
+          sql: "SELECT id, name, status, schedule, created_at, reactivated_at FROM customers WHERE id = ?",
           args: [customerId],
         });
         const customer = cRes.rows[0] as any;
@@ -2772,7 +2932,7 @@ async function startServer() {
         }
 
         const status = String(customer.status || "active").toLowerCase();
-        if (status === "inactive" || status === "suspended") {
+        if (status === "deactivated" || status === "inactive" || status === "suspended") {
           return res.json({
             role: "customer",
             isApplicable: false,
@@ -2812,7 +2972,10 @@ async function startServer() {
 
         // Respect customer activation date: do not flag dates before account creation
         const customerCreatedDate = customer.created_at ? String(customer.created_at).slice(0, 10) : requestedStart;
-        const effectiveStart = customerCreatedDate > requestedStart ? customerCreatedDate : requestedStart;
+        const reactivatedAt = customer.reactivated_at ? String(customer.reactivated_at).slice(0, 10) : "";
+        const reactivatedEffectiveDate = reactivatedAt ? getNextDateIST(reactivatedAt) : "";
+        const effectiveStart = [customerCreatedDate, requestedStart, reactivatedEffectiveDate]
+          .reduce((latest, date) => date > latest ? date : latest);
 
         const dates = generateDatesInRange(effectiveStart, todayIST);
         if (dates.length === 0) {
@@ -2958,7 +3121,7 @@ async function startServer() {
 
         // Get all active customers for this vendor
         const custRes = await db.execute({
-          sql: `SELECT id, name, customer_code, status, schedule, created_at
+          sql: `SELECT id, name, customer_code, status, schedule, created_at, reactivated_at
                 FROM customers
                 WHERE vendor_id = ? AND (status IS NULL OR status = 'active')`,
           args: [vendorId],
@@ -3015,7 +3178,10 @@ async function startServer() {
 
           // Respect customer's own start/activation date
           const custCreatedDate = c.created_at ? String(c.created_at).slice(0, 10) : vendorEffectiveStart;
-          const custEffectiveStart = custCreatedDate > vendorEffectiveStart ? custCreatedDate : vendorEffectiveStart;
+          const reactivatedAt = c.reactivated_at ? String(c.reactivated_at).slice(0, 10) : "";
+          const reactivatedEffectiveDate = reactivatedAt ? getNextDateIST(reactivatedAt) : "";
+          const custEffectiveStart = [custCreatedDate, vendorEffectiveStart, reactivatedEffectiveDate]
+            .reduce((latest, date) => date > latest ? date : latest);
 
           const dates = generateDatesInRange(custEffectiveStart, todayIST);
           for (const d of dates) {
@@ -3819,7 +3985,7 @@ async function startServer() {
 
     // Vendor-scoped stats
     if (vendorId) {
-      const [custR, amR, pmR, revR, advR, dedR, feedR] = await Promise.all([
+      const [custR, amR, pmR, revR, advR, dedR, feedR, reductionR] = await Promise.all([
         db.execute({ sql: "SELECT COUNT(*) as count FROM customers WHERE vendor_id = ?", args: [vendorId] }),
         db.execute({ sql: "SELECT SUM(e.liters) as total FROM milk_entries e JOIN customers c ON e.customer_id = c.id WHERE e.date = ? AND e.shift = 'AM' AND c.vendor_id = ?", args: [today, vendorId] }),
         db.execute({ sql: "SELECT SUM(e.liters) as total FROM milk_entries e JOIN customers c ON e.customer_id = c.id WHERE e.date = ? AND e.shift = 'PM' AND c.vendor_id = ?", args: [today, vendorId] }),
@@ -3827,16 +3993,22 @@ async function startServer() {
         db.execute({ sql: "SELECT SUM(a.amount) as total FROM advances a JOIN customers c ON a.customer_id = c.id WHERE a.date LIKE ? AND a.type = 'advance' AND c.vendor_id = ?", args: [`${currentMonth}%`, vendorId] }),
         db.execute({ sql: "SELECT SUM(a.amount) as total FROM advances a JOIN customers c ON a.customer_id = c.id WHERE a.date LIKE ? AND a.type = 'deduction' AND c.vendor_id = ?", args: [`${currentMonth}%`, vendorId] }),
         db.execute({ sql: "SELECT SUM(p.amount) as total FROM feed_purchases p JOIN customers c ON p.customer_id = c.id WHERE p.date LIKE ? AND c.vendor_id = ?", args: [`${currentMonth}%`, vendorId] }),
+        db.execute({ sql: "SELECT SUM(cattle_feed_reduction) as total FROM customers WHERE vendor_id = ?", args: [vendorId] }),
       ]);
       const todayAM = (amR.rows[0]?.total as number) || 0;
       const todayPM = (pmR.rows[0]?.total as number) || 0;
+      const monthlyRevenue = (revR.rows[0]?.total as number) || 0;
+      const monthlyAdvances = (advR.rows[0]?.total as number) || 0;
+      const monthlyDeductions = (dedR.rows[0]?.total as number) || 0;
+      const cattle_feed_reduction = (reductionR.rows[0]?.total as number) || 0;
       return res.json({
         totalCustomers: (custR.rows[0]?.count as number) || 0,
         todaySupply: todayAM + todayPM, todayAM, todayPM,
-        monthlyRevenue: (revR.rows[0]?.total as number) || 0,
-        monthlyAdvances: (advR.rows[0]?.total as number) || 0,
-        monthlyDeductions: (dedR.rows[0]?.total as number) || 0,
+        monthlyRevenue,
+        monthlyAdvances,
+        monthlyDeductions,
         monthlyFeed: (feedR.rows[0]?.total as number) || 0,
+        pendingPayments: Math.max(0, monthlyRevenue - monthlyAdvances - monthlyDeductions - cattle_feed_reduction),
       });
     }
 
@@ -3864,7 +4036,7 @@ async function startServer() {
         todaySupply: todayAM + todayPM, todayAM, todayPM,
         monthlyRevenue, monthlyAdvances, monthlyDeductions, monthlyFeed,
         cattle_feed_reduction,
-        advanceBalance, pendingPayments: Math.max(0, monthlyRevenue - monthlyDeductions - cattle_feed_reduction),
+        advanceBalance, pendingPayments: Math.max(0, monthlyRevenue - monthlyAdvances - monthlyDeductions - cattle_feed_reduction),
       });
     }
 
@@ -3883,6 +4055,7 @@ async function startServer() {
     const todayAM = (amR.rows[0]?.total as number) || 0;
     const todayPM = (pmR.rows[0]?.total as number) || 0;
     const monthlyRevenue = (revR.rows[0]?.total as number) || 0;
+    const monthlyAdvances = (advR.rows[0]?.total as number) || 0;
     const monthlyDeductions = (dedR.rows[0]?.total as number) || 0;
     const monthlyFeed = (feedR.rows[0]?.total as number) || 0;
     const cattle_feed_reduction = (redR.rows[0]?.total as number) || 0;
@@ -3890,11 +4063,11 @@ async function startServer() {
       totalCustomers: (custR.rows[0]?.count as number) || 0,
       todaySupply: todayAM + todayPM, todayAM, todayPM,
       monthlyRevenue,
-      monthlyAdvances: (advR.rows[0]?.total as number) || 0,
+      monthlyAdvances,
       monthlyDeductions, monthlyFeed,
       cattle_feed_reduction,
       totalAdvanceBalance: ((borrR.rows[0]?.total as number) || 0) - ((repR.rows[0]?.total as number) || 0),
-      pendingPayments: Math.max(0, monthlyRevenue - monthlyDeductions - cattle_feed_reduction),
+      pendingPayments: Math.max(0, monthlyRevenue - monthlyAdvances - monthlyDeductions - cattle_feed_reduction),
     });
   });
 
@@ -4010,6 +4183,11 @@ async function startServer() {
       req.query.startDate as string,
       req.query.endDate as string
     );
+    const billingMonth = /^\d{4}-(0[1-9]|1[0-2])$/.test(month) ? month : startDate.slice(0, 7);
+    const [billingYear, billingMonthNumber] = billingMonth.split("-").map(Number);
+    const monthStart = `${billingMonth}-01`;
+    const monthEndDay = new Date(billingYear, billingMonthNumber, 0).getDate();
+    const monthEnd = `${billingMonth}-${String(monthEndDay).padStart(2, "0")}`;
     const includeFeedReduction = shouldBillFeedReduction(req.query.cycle as string | undefined, startDate);
     const authHeader = req.headers.authorization;
     let worker_id: number | null = null;
@@ -4028,15 +4206,37 @@ async function startServer() {
       : "SELECT date, shift, liters, fat, snf, rate, amount FROM milk_entries WHERE customer_id = ? AND date >= ? AND date <= ? ORDER BY date ASC, shift ASC";
     const milkArgs = worker_id ? [customerId, startDate, endDate, worker_id] : [customerId, startDate, endDate];
 
-    const [milkR, advR, feedR, feedReductionR, borrR, repR, payR] = await Promise.all([
+    const [milkR, advR, feedR, feedReductionR, advanceSummaryR, payR] = await Promise.all([
       db.execute({ sql: milkSql, args: milkArgs }),
       db.execute({ sql: "SELECT id, date, amount, type FROM advances WHERE customer_id = ? AND date >= ? AND date <= ? ORDER BY date ASC", args: [customerId, startDate, endDate] }),
       db.execute({ sql: "SELECT p.id, p.date, p.quantity, p.unit_price, p.amount, t.name as feed_name FROM feed_purchases p JOIN feed_types t ON p.feed_type_id = t.id WHERE p.customer_id = ? AND p.date >= ? AND p.date <= ? ORDER BY p.date ASC", args: [customerId, startDate, endDate] }),
       db.execute({ sql: "SELECT id, month, quantity, unit_price, amount FROM feed_reductions WHERE customer_id = ? AND month >= ? AND month <= ? AND ? = 1 ORDER BY month ASC", args: [customerId, startDate.slice(0, 7), endDate.slice(0, 7), includeFeedReduction ? 1 : 0] }),
-      db.execute({ sql: "SELECT SUM(amount) as total FROM advances WHERE customer_id = ? AND type = 'advance'", args: [customerId] }),
-      db.execute({ sql: "SELECT SUM(amount) as total FROM advances WHERE customer_id = ? AND type = 'deduction'", args: [customerId] }),
+      db.execute({
+        sql: `SELECT
+                COALESCE(SUM(CASE
+                  WHEN date < ? THEN CASE WHEN type = 'deduction' THEN -amount ELSE amount END
+                  ELSE 0
+                END), 0) AS previous_balance,
+                COALESCE(SUM(CASE
+                  WHEN date >= ? AND date <= ? AND type = 'advance' THEN amount
+                  ELSE 0
+                END), 0) AS current_cash_advances,
+                COALESCE(SUM(CASE
+                  WHEN date >= ? AND date <= ? AND type = 'deduction' THEN amount
+                  ELSE 0
+                END), 0) AS current_month_adjustments
+              FROM advances
+              WHERE customer_id = ?`,
+        args: [monthStart, monthStart, monthEnd, monthStart, monthEnd, customerId],
+      }),
       db.execute({ sql: "SELECT * FROM payments WHERE recipient_type = 'customer' AND recipient_id = ? AND date >= ? AND date <= ? ORDER BY date DESC", args: [customerId, startDate, endDate] }),
     ]);
+    const advanceSummaryRow = (advanceSummaryR.rows[0] || {}) as Record<string, unknown>;
+    const monthlyAdvanceBalance = calculateMonthlyAdvanceBalance(
+      advanceSummaryRow.previous_balance,
+      advanceSummaryRow.current_cash_advances,
+      advanceSummaryRow.current_month_adjustments
+    );
 
     res.json({
       customer: custR.rows[0],
@@ -4047,8 +4247,11 @@ async function startServer() {
       feedPurchases: feedR.rows,
       feedReductions: feedReductionR.rows,
       payments: payR.rows,
-      totalCashAdvances: (borrR.rows[0]?.total as number) || 0,
-      advanceBalance: ((borrR.rows[0]?.total as number) || 0) - ((repR.rows[0]?.total as number) || 0),
+      previousMonthAdvanceBalance: monthlyAdvanceBalance.openingBalance,
+      currentMonthCashAdvances: monthlyAdvanceBalance.currentCashAdvances,
+      currentMonthAdvanceAdjustments: monthlyAdvanceBalance.currentMonthAdjustments,
+      totalCashAdvances: monthlyAdvanceBalance.currentCashAdvances,
+      advanceBalance: monthlyAdvanceBalance.closingBalance,
     });
   });
 

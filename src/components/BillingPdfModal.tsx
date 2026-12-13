@@ -36,6 +36,10 @@ import {
 } from '../utils/pdfGenerator';
 import { loadStoredAuth } from '../auth';
 import { useTranslation } from '../i18n';
+import {
+  calculateMonthlyAdvanceBalance,
+  calculateMonthlyNetSettlement,
+} from '../utils/advanceBalance';
 
 export type DocType = 'bill' | 'milk' | 'feed' | 'payment';
 
@@ -59,8 +63,10 @@ interface BillingPdfModalProps {
     feedReductions?: any[];
     payments?: any[];
     totalCashAdvances?: number;
+    previousMonthAdvanceBalance?: number;
+    currentMonthCashAdvances?: number;
+    currentMonthAdvanceAdjustments?: number;
     advanceBalance?: number;
-    previousBalance?: number;
   } | null;
   selectedMonth: string;
   cycleInfo: {
@@ -115,6 +121,14 @@ export default function BillingPdfModal({
 
   const auth = loadStoredAuth();
   const customer = detailedData?.customer || {};
+  const rawMilkRate = customer.default_rate;
+  const milkRate =
+    rawMilkRate !== null &&
+    rawMilkRate !== undefined &&
+    String(rawMilkRate).trim() !== '' &&
+    Number.isFinite(Number(rawMilkRate))
+      ? Number(rawMilkRate)
+      : undefined;
 
   // Business info fallback hierarchy
   const businessName = customer?.vendor_name || auth?.vendorName || 'DairyFlow Dairy';
@@ -130,22 +144,31 @@ export default function BillingPdfModal({
   const totalMilkAmount = milkEntries.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
   const totalLiters = milkEntries.reduce((acc, curr) => acc + (Number(curr.liters) || 0), 0);
 
-  const totalCashAdvances = detailedData?.totalCashAdvances !== undefined
-    ? Number(detailedData.totalCashAdvances) || 0
-    : advances
-      .filter((a: any) => a.type !== 'deduction')
-      .reduce((acc, curr: any) => acc + (Number(curr.amount) || 0), 0);
-
-  const totalBillDeductions = advances
+  const fallbackCashAdvances = advances
+    .filter((advance: any) => advance.type === 'advance')
+    .reduce((total, advance: any) => total + (Number(advance.amount) || 0), 0);
+  const fallbackBillDeductions = advances
     .filter((a: any) => a.type === 'deduction')
     .reduce((acc, curr: any) => acc + (Number(curr.amount) || 0), 0);
+  const monthlyAdvanceBalance = calculateMonthlyAdvanceBalance(
+    detailedData?.previousMonthAdvanceBalance,
+    detailedData?.currentMonthCashAdvances ?? detailedData?.totalCashAdvances ?? fallbackCashAdvances,
+    detailedData?.currentMonthAdvanceAdjustments ?? fallbackBillDeductions
+  );
+  const totalCashAdvances = monthlyAdvanceBalance.currentCashAdvances;
+  const totalBillDeductions = monthlyAdvanceBalance.currentMonthAdjustments;
 
   const totalFeedAmount = feedPurchases.reduce((acc, curr) => acc + (Number(curr.amount) || 0), 0);
   const cattleFeedReduction = feedReductions.reduce((sum, record) => sum + (Number(record.amount) || 0), 0);
   const netCattleFeed = Math.max(0, totalFeedAmount - cattleFeedReduction);
 
-  const advanceBalance = detailedData?.advanceBalance !== undefined ? detailedData.advanceBalance : 0;
-  const finalPayable = Math.max(0, totalMilkAmount - totalBillDeductions - cattleFeedReduction);
+  const advanceBalance = monthlyAdvanceBalance.closingBalance;
+  const finalPayable = calculateMonthlyNetSettlement(
+    totalMilkAmount,
+    totalCashAdvances,
+    totalBillDeductions,
+    netCattleFeed
+  );
 
   // Trigger PDF Generation and action
   const handleGenerate = async (action: PdfAction) => {
@@ -173,6 +196,7 @@ export default function BillingPdfModal({
           customerName: customer.name || 'Farmer',
           customerId: customer.customer_code || String(customer.id || 'N/A'),
           customerPhone: customer.phone,
+          milkRate,
           cycleLabel: cycleInfo.label,
           startDate: cycleInfo.startDate,
           endDate: cycleInfo.endDate,
@@ -198,6 +222,7 @@ export default function BillingPdfModal({
           customerName: customer.name || 'Farmer',
           customerId: customer.customer_code || String(customer.id || 'N/A'),
           customerPhone: customer.phone,
+          milkRate,
           customerUpiId: customer.upi_id,
           cycleLabel: cycleInfo.label,
           startDate: cycleInfo.startDate,
@@ -242,7 +267,7 @@ export default function BillingPdfModal({
           netCattleFeed,
           finalPayable,
           advanceBalance,
-          previousBalance: detailedData?.previousBalance,
+          previousMonthAdvanceBalance: monthlyAdvanceBalance.openingBalance,
         });
       } else if (activeTab === 'feed') {
         result = await generateCattleFeedStatement({
@@ -251,6 +276,7 @@ export default function BillingPdfModal({
           businessPhone,
           customerName: customer.name || 'Farmer',
           customerId: customer.customer_code || String(customer.id || 'N/A'),
+          milkRate,
           cycleLabel: cycleInfo.label,
           feedPurchases: feedPurchases.map((f: any) => ({
             date: f.date,
@@ -281,6 +307,7 @@ export default function BillingPdfModal({
           businessPhone,
           customerName: customer.name || 'Farmer',
           customerId: customer.customer_code || String(customer.id || 'N/A'),
+          milkRate,
           paymentDate: pDate,
           paymentAmount: pAmount,
           paymentMode: pMode,

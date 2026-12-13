@@ -20,6 +20,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { Cattle, CattleVaccination, Customer, CattleType, CattleStatus } from '../types';
 import { useTranslation } from '../i18n';
+import { normalizeSearchText } from '../utils/search';
 
 interface CattleManagementProps {
   customerId?: string;
@@ -373,15 +374,16 @@ export default function CattleManagement({
   // Filtered Cattle List
   const filteredCattle = useMemo(() => {
     return cattleList.filter((c) => {
+      if (!c || typeof c !== 'object') return false;
       if (typeFilter !== 'all' && c.type !== typeFilter) return false;
       if (statusFilter !== 'all' && c.status !== statusFilter) return false;
       if (selectedCustomerFilter !== 'all' && String(c.customer_id) !== String(selectedCustomerFilter)) return false;
 
-      if (searchQuery.trim()) {
-        const q = searchQuery.toLowerCase();
-        const matchName = c.name && c.name.toLowerCase().includes(q);
-        const matchCustomer = c.customer_name && c.customer_name.toLowerCase().includes(q);
-        const matchCode = c.customer_code && c.customer_code.toLowerCase().includes(q);
+      const searchTerm = normalizeSearchText(searchQuery);
+      if (searchTerm) {
+        const matchName = normalizeSearchText(c.name).includes(searchTerm);
+        const matchCustomer = normalizeSearchText(c.customer_name).includes(searchTerm);
+        const matchCode = normalizeSearchText(c.customer_code).includes(searchTerm);
         if (!matchName && !matchCustomer && !matchCode) return false;
       }
       return true;

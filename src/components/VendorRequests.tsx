@@ -6,6 +6,7 @@ import {
   Search, RefreshCw
 } from "lucide-react";
 import { apiFetch } from "../api";
+import { normalizeSearchText } from "../utils/search";
 
 export interface VendorRequest {
   id: number;
@@ -64,18 +65,25 @@ export default function VendorRequests() {
 
   const showMsg = (type: "success" | "error", text: string) => {
     setActionMsg({ type, text });
-    setTimeout(() => setActionMsg(null), 4000);
+    setTimeout(() => setActionMsg(null), 10000);
   };
 
   const handleApprove = async () => {
     if (!approveRequest) return;
     setActionLoading(true);
     try {
-      const res = await apiFetch<{ success: boolean; message: string }>(`/api/admin/vendor-requests/${approveRequest.id}/approve`, {
+      const res = await apiFetch<{
+        success: boolean;
+        emailStatus: "sent" | "failed" | "not_configured";
+        message: string;
+      }>(`/api/admin/vendor-requests/${approveRequest.id}/approve`, {
         method: "PUT",
         headers: { Authorization: "Bearer admin-token" },
-      });
-      showMsg("success", res.message || `Vendor account created for ${approveRequest.vendor_name}!`);
+      }, { retries: 0 });
+      showMsg(
+        res.emailStatus === "sent" ? "success" : "error",
+        res.message || `Vendor account created for ${approveRequest.vendor_name}.`
+      );
       setApproveRequest(null);
       fetchRequests();
     } catch (err: any) {
@@ -85,6 +93,35 @@ export default function VendorRequests() {
     }
   };
 
+
+  const handleResendEmail = async (request: VendorRequest) => {
+    setActionLoading(true);
+    try {
+      const res = await apiFetch<{
+        success: boolean;
+        emailStatus: "sent" | "failed" | "not_configured";
+        message: string;
+      }>(`/api/admin/vendor-requests/${request.id}/resend-email`, {
+        method: "PUT",
+        headers: { Authorization: "******" },
+      }, { retries: 0 });
+      showMsg(
+        res.emailStatus === "sent" ? "success" : "error",
+        res.message || "Approval email could not be sent."
+      );
+    } catch (err: any) {
+      const errorMessage = String(err?.message || err);
+      showMsg(
+        "error",
+        errorMessage.includes("Cannot PUT /api/admin/vendor-requests/") &&
+          errorMessage.includes("/resend-email")
+          ? "This server version does not support email resend yet. Deploy and restart the latest backend, then try again."
+          : errorMessage || "Failed to resend the approval email."
+      );
+    } finally {
+      setActionLoading(false);
+    }
+  };
 
   const handleReject = async () => {
     if (!rejectRequest) return;
@@ -144,14 +181,15 @@ export default function VendorRequests() {
     rejected: requests.filter((r) => r.status === "rejected").length,
   };
 
+  const searchTerm = normalizeSearchText(searchQuery);
   const filtered = requests.filter((r) => {
+    if (!r || typeof r !== "object") return false;
     const matchesStatus = filterStatus === "all" || r.status === filterStatus;
-    const q = searchQuery.toLowerCase();
     const matchesSearch =
-      !q ||
-      r.vendor_name.toLowerCase().includes(q) ||
-      r.email.toLowerCase().includes(q) ||
-      r.requested_username.toLowerCase().includes(q);
+      !searchTerm ||
+      normalizeSearchText(r.vendor_name).includes(searchTerm) ||
+      normalizeSearchText(r.email).includes(searchTerm) ||
+      normalizeSearchText(r.requested_username).includes(searchTerm);
     return matchesStatus && matchesSearch;
   });
 
@@ -368,6 +406,15 @@ export default function VendorRequests() {
                             <X size={14} /> Reject
                           </button>
                         </>
+                      )}
+                      {req.status === "approved" && (
+                        <button
+                          onClick={() => handleResendEmail(req)}
+                          disabled={actionLoading}
+                          className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold hover:bg-emerald-100 disabled:opacity-60 transition-all"
+                        >
+                          <Mail size={14} /> {actionLoading ? "Sending..." : "Resend Email"}
+                        </button>
                       )}
                     </div>
                   </div>
@@ -641,7 +688,7 @@ export default function VendorRequests() {
               </div>
               <h3 className="font-bold text-slate-900 text-lg mb-2">Approve Vendor Request?</h3>
               <p className="text-sm text-slate-500 mb-3">
-                This will create a new Vendor account for <strong>{approveRequest.vendor_name}</strong> and send an approval email to their Gmail box.
+                This will create a new Vendor account for <strong>{approveRequest.vendor_name}</strong> and email their login details to the address below.
               </p>
               <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-3.5 mb-5 text-left space-y-1.5">
                 <p className="text-xs text-emerald-800"><strong>Username:</strong> {approveRequest.requested_username}</p>

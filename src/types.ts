@@ -64,6 +64,10 @@ export interface Customer {
   account_number?: string;
   ifsc_code?: string;
   upi_id?: string;
+  status?: 'active' | 'deactivated';
+  deactivated_at?: string | null;
+  reactivated_at?: string | null;
+  status_updated_by?: string | null;
   created_at: string;
 }
 
@@ -131,6 +135,7 @@ export interface Stats {
   todayAM: number;
   todayPM: number;
   monthlyRevenue: number;
+  monthlyAdvances?: number;
   monthlyFeed?: number;
   cattle_feed_reduction?: number;
   pendingPayments: number;

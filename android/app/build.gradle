@@ -1,5 +1,22 @@
     apply plugin: 'com.android.application'
 
+    def releaseSigningPropertiesFile = rootProject.file("app/key.properties")
+    def releaseSigningProperties = new Properties()
+    if (releaseSigningPropertiesFile.exists()) {
+        releaseSigningPropertiesFile.withInputStream { stream ->
+            releaseSigningProperties.load(stream)
+        }
+    }
+
+    gradle.taskGraph.whenReady { taskGraph ->
+        def releaseArtifactTasks = taskGraph.allTasks.findAll {
+            it.name in ["assembleRelease", "bundleRelease"]
+        }
+        if (!releaseArtifactTasks.isEmpty() && !releaseSigningPropertiesFile.exists()) {
+            throw new GradleException("Release builds require local signing settings in android/app/key.properties.")
+        }
+    }
+
 android {
     namespace = "com.onrender.dairyflow_main.twa"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -7,8 +24,8 @@ android {
         applicationId "com.onrender.dairyflow_main.twa"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 12
-        versionName "1.0.12"
+        versionCode 13
+        versionName "1.0.13"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -18,10 +35,12 @@ android {
     }
     signingConfigs {
         release {
-            storeFile file('signing.keystore')
-            storePassword "REDACTED"
-            keyAlias "REDACTED"
-            keyPassword "REDACTED"
+            if (releaseSigningPropertiesFile.exists()) {
+                storeFile file(releaseSigningProperties.getProperty("storeFile"))
+                storePassword releaseSigningProperties.getProperty("storePassword")
+                keyAlias releaseSigningProperties.getProperty("keyAlias")
+                keyPassword releaseSigningProperties.getProperty("keyPassword")
+            }
         }
     }
     buildTypes {

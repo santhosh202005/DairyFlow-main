@@ -34,6 +34,7 @@ import { useTranslation } from '../i18n';
 import SendMoneyModal from './SendMoneyModal';
 import BillingPdfModal, { DocType } from './BillingPdfModal';
 import ReceiptHistoryModal from './ReceiptHistoryModal';
+import { groupMilkEntriesByDate } from '../utils/milkEntryGrouping';
 
 interface BillingProps {
   customerId?: string;
@@ -41,6 +42,77 @@ interface BillingProps {
   workerId?: string;
   isCustomer?: boolean;
 }
+
+const normalizeBillingRecords = (data: unknown): BillingRecord[] => {
+  if (!Array.isArray(data)) return [];
+
+  const numericFields = [
+    'total_liters',
+    'total_amount',
+    'total_advance',
+    'total_deduction',
+    'total_feed',
+    'cattle_feed_reduction',
+    'net_cattle_feed',
+    'remaining_feed_balance',
+    'final_payable',
+    'advance_balance',
+  ] as const;
+
+  return data.flatMap((value: unknown, index: number) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      console.warn(`[Billing] Skipping invalid billing record at index ${index}.`);
+      return [];
+    }
+
+    const record = value as Record<string, unknown>;
+    const customerId = record.customer_id;
+    if (
+      (typeof customerId !== 'string' && typeof customerId !== 'number') ||
+      (typeof customerId === 'number' && !Number.isFinite(customerId)) ||
+      String(customerId).trim() === ''
+    ) {
+      console.warn(`[Billing] Skipping billing record without a valid customer ID at index ${index}.`);
+      return [];
+    }
+
+    const amounts: Record<
+      (typeof numericFields)[number],
+      number
+    > = {} as Record<(typeof numericFields)[number], number>;
+    for (const field of numericFields) {
+      const rawAmount = record[field];
+      const amount =
+        typeof rawAmount === 'number'
+          ? rawAmount
+          : typeof rawAmount === 'string' && rawAmount.trim()
+            ? Number(rawAmount)
+            : Number.NaN;
+
+      if (!Number.isFinite(amount)) {
+        console.warn(`[Billing] Skipping billing record with invalid ${field} at index ${index}.`);
+        return [];
+      }
+
+      amounts[field] = amount;
+    }
+
+    const optionalString = (field: string) =>
+      typeof record[field] === 'string' ? record[field] : undefined;
+
+    return [{
+      customer_id: String(customerId),
+      name: typeof record.name === 'string' ? record.name.trim() : '',
+      phone: optionalString('phone'),
+      upi_id: optionalString('upi_id'),
+      bank_name: optionalString('bank_name'),
+      account_number: optionalString('account_number'),
+      ifsc_code: optionalString('ifsc_code'),
+      customer_code: optionalString('customer_code'),
+      ...amounts,
+    }];
+  });
+};
 
 const getAuthHeaders = (): Record<string, string> => {
   const token = localStorage.getItem('dairy_auth_token');
@@ -61,8 +133,10 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     feedReductions: any[];
     payments?: any[];
     totalCashAdvances?: number;
+    previousMonthAdvanceBalance?: number;
+    currentMonthCashAdvances?: number;
+    currentMonthAdvanceAdjustments?: number;
     advanceBalance?: number;
-    previousBalance?: number;
   } | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   
@@ -180,7 +254,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     }
     fetch(url, { headers: getAuthHeaders() })
       .then(res => res.json())
-      .then(data => setBillingData(Array.isArray(data) ? data : []))
+      .then(data => setBillingData(normalizeBillingRecords(data)))
       .catch(() => setBillingData([]))
       .finally(() => setIsLoadingBilling(false));
   };
@@ -303,11 +377,19 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     }
   };
 
-  const filteredBilling = billingData.filter(b => 
-    b.name.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
-    b.customer_id.toLowerCase().includes(debouncedSearch.toLowerCase()) ||
-    (b.phone && b.phone.includes(debouncedSearch))
-  );
+  const normalizedSearch = debouncedSearch.trim().toLowerCase();
+  const filteredBilling = billingData.filter(record => {
+    if (!normalizedSearch) return true;
+
+    const name = (record.name || '').trim().toLowerCase();
+    const customerId = String(record.customer_id ?? '').toLowerCase();
+    const phone = (record.phone || '').trim().toLowerCase();
+    return (
+      name.includes(normalizedSearch) ||
+      customerId.includes(normalizedSearch) ||
+      phone.includes(normalizedSearch)
+    );
+  });
 
   // Cycle Selector Component
   const renderCycleSelector = () => (
@@ -433,6 +515,10 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     }
 
     const totalMilkAmount = detailedData.milkEntries.reduce((acc, curr) => acc + curr.amount, 0);
+    const dailyMilkEntries = groupMilkEntriesByDate(detailedData.milkEntries);
+    const totalAmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.am?.liters || 0), 0);
+    const totalPmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.pm?.liters || 0), 0);
+    const totalMilkLiters = totalAmLiters + totalPmLiters;
     const totalCashAdvances = detailedData.totalCashAdvances !== undefined
       ? Number(detailedData.totalCashAdvances) || 0
       : (detailedData.advances || [])
@@ -1059,101 +1145,93 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                 <Droplets size={13} className="text-emerald-500" />
                 {t('milkSupplyDetails')}
               </h4>
-              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{detailedData.milkEntries.length} {t('recordsLabel')}</span>
+              <span className="text-[10px] font-bold text-slate-400 uppercase tracking-widest">{dailyMilkEntries.length} {t('recordsLabel')}</span>
             </div>
             <div className="hidden sm:block overflow-x-auto">
               <table className="w-full text-left mobile-compact-table">
                 <thead className="bg-white/90 backdrop-blur sticky top-0 z-10">
                   <tr className="border-b border-slate-50">
                     <th className="px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest">{t('date')}</th>
-                    <th className="px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest">{t('shift')}</th>
-                    <th className="px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest">{t('liters')}</th>
-                    {!isWorker && <th className="hidden sm:table-cell px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest">{t('rate')}</th>}
+                    <th className="px-4 md:px-8 py-3 md:py-4 font-black text-amber-600 text-[10px] uppercase tracking-widest">AM (L)</th>
+                    <th className="px-4 md:px-8 py-3 md:py-4 font-black text-indigo-600 text-[10px] uppercase tracking-widest">PM (L)</th>
+                    <th className="px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest">{t('dailyTotalLiters')}</th>
                     {!isWorker && <th className="px-4 md:px-8 py-3 md:py-4 font-black text-slate-500 text-[10px] uppercase tracking-widest text-right">{t('value')}</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-50/50">
-                  {detailedData.milkEntries.map((e, idx) => (
-                    <tr key={idx} className="group hover:bg-slate-50/50 transition-colors">
+                  {dailyMilkEntries.map((entry) => (
+                    <tr key={entry.date} className="group hover:bg-slate-50/50 transition-colors">
                       <td className="px-4 md:px-8 py-2.5 md:py-4">
                         <p className="text-xs md:text-sm font-bold text-slate-700">
-                          {new Date(e.date + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
+                          {new Date(entry.date + 'T00:00:00').toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}
                         </p>
                       </td>
-                      <td className="px-4 md:px-8 py-2.5 md:py-4">
-                        <span className={`px-1.5 py-0.5 md:px-3 md:py-1 rounded-full text-[9px] font-black uppercase tracking-widest ${
-                          e.shift === 'AM' ? 'bg-amber-50 text-amber-600 border border-amber-100' : 'bg-indigo-50 text-indigo-600 border border-indigo-100'
-                        }`}>
-                          {e.shift}
-                        </span>
+                      <td className="px-4 md:px-8 py-2.5 md:py-4 text-xs md:text-sm font-black text-amber-700">
+                        {entry.am ? `${entry.am.liters.toFixed(1)} L` : '-'}
                       </td>
-                      <td className="px-4 md:px-8 py-2.5 md:py-4">
-                        <span className="text-xs md:text-sm font-black text-slate-600">{e.liters.toFixed(1)} L</span>
+                      <td className="px-4 md:px-8 py-2.5 md:py-4 text-xs md:text-sm font-black text-indigo-700">
+                        {entry.pm ? `${entry.pm.liters.toFixed(1)} L` : '-'}
                       </td>
-                      {!isWorker && (
-                        <td className="hidden sm:table-cell px-4 md:px-8 py-2.5 md:py-4">
-                          <span className="text-[10px] md:text-xs font-bold text-slate-400">₹{e.rate || ((detailedData as any).customer?.default_rate || 30)}</span>
-                        </td>
-                      )}
+                      <td className="px-4 md:px-8 py-2.5 md:py-4 text-xs md:text-sm font-black text-slate-700">
+                        {entry.totalLiters.toFixed(1)} L
+                      </td>
                       {!isWorker && (
                         <td className="px-4 md:px-8 py-2.5 md:py-4 text-right">
-                          <p className="text-xs md:text-sm font-display font-black text-slate-900 tracking-tight">₹{e.amount.toFixed(2)}</p>
+                          <p className="text-xs md:text-sm font-display font-black text-slate-900 tracking-tight">₹{entry.totalAmount.toFixed(2)}</p>
                         </td>
                       )}
                     </tr>
                   ))}
-                  {detailedData.milkEntries.length === 0 && (
-                    <tr><td colSpan={isWorker ? 3 : 5} className="py-6 text-center text-slate-300 italic font-medium text-sm">{t('noMilkEntriesForCycle')}</td></tr>
+                  {dailyMilkEntries.length === 0 && (
+                    <tr><td colSpan={isWorker ? 4 : 5} className="py-6 text-center text-slate-300 italic font-medium text-sm">{t('noMilkEntriesForCycle')}</td></tr>
                   )}
                   <tr className="bg-slate-50">
-                    <td colSpan={2} className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-slate-900 uppercase">{t('subtotal')}</td>
-                    <td className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-slate-900">{detailedData.milkEntries.reduce((acc, curr) => acc + curr.liters, 0).toFixed(1)} L</td>
-                    {!isWorker && <td className="hidden sm:table-cell px-4 md:px-8 py-3 md:py-4"></td>}
+                    <td className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-slate-900 uppercase">{t('subtotal')}</td>
+                    <td className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-amber-700">{totalAmLiters.toFixed(1)} L</td>
+                    <td className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-indigo-700">{totalPmLiters.toFixed(1)} L</td>
+                    <td className="px-4 md:px-8 py-3 md:py-4 text-xs md:text-sm font-black text-slate-900">{totalMilkLiters.toFixed(1)} L</td>
                     {!isWorker && <td className="px-4 md:px-8 py-3 md:py-4 text-right text-base md:text-lg font-display font-black text-emerald-600">₹{totalMilkAmount.toFixed(2)}</td>}
                   </tr>
                 </tbody>
               </table>
             </div>
             <div className="sm:hidden divide-y divide-slate-100 px-3">
-              {detailedData.milkEntries.map((entry, index) => (
-                <div key={index} className="py-3">
-                  <div className="flex items-center justify-between gap-3">
-                    <p className="text-xs font-bold text-slate-800">
-                      {new Date(entry.date + 'T00:00:00').toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-IN', { day: 'numeric', month: 'short' })}
-                    </p>
-                    <span className={`rounded-full px-2 py-0.5 text-[10px] font-black ${entry.shift === 'AM' ? 'bg-amber-50 text-amber-700' : 'bg-indigo-50 text-indigo-700'}`}>
-                      {entry.shift}
-                    </span>
-                  </div>
-                  <div className={`mt-2 grid ${isWorker ? 'grid-cols-1' : 'grid-cols-3'} gap-2`}>
-                    <div>
-                      <p className="text-[10px] font-semibold text-slate-400">{t('liters')}</p>
-                      <p className="text-xs font-bold text-slate-700">{Number(entry.liters).toFixed(1)} L</p>
+              {dailyMilkEntries.map((entry) => (
+                <div key={entry.date} className="py-2.5">
+                  <div className="grid grid-cols-[1.2fr_0.8fr_0.8fr_1fr] items-center gap-1">
+                    <div className="min-w-0">
+                      <p className="text-[9px] font-semibold text-slate-500">{t('date')}</p>
+                      <p className="text-[11px] font-bold text-slate-800">
+                        {new Date(entry.date + 'T00:00:00').toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-IN', { day: 'numeric', month: 'short' })}
+                      </p>
                     </div>
-                    {!isWorker && (
-                      <>
-                        <div>
-                          <p className="text-[10px] font-semibold text-slate-400">{t('rate')}</p>
-                          <p className="text-xs font-bold text-slate-700">₹{entry.rate || ((detailedData as any).customer?.default_rate || 30)}/L</p>
-                        </div>
-                        <div>
-                          <p className="text-[10px] font-semibold text-slate-400">{t('amount')}</p>
-                          <p className="text-xs font-black text-emerald-700">₹{Number(entry.amount).toFixed(2)}</p>
-                        </div>
-                      </>
-                    )}
+                    <div className="min-w-0 rounded-md bg-amber-50 px-1 py-1.5 text-center">
+                      <p className="text-[9px] font-semibold text-amber-700">AM (L)</p>
+                      <p className="text-[11px] font-bold text-slate-800">{entry.am ? entry.am.liters.toFixed(1) : '-'}</p>
+                    </div>
+                    <div className="min-w-0 rounded-md bg-indigo-50 px-1 py-1.5 text-center">
+                      <p className="text-[9px] font-semibold text-indigo-700">PM (L)</p>
+                      <p className="text-[11px] font-bold text-slate-800">{entry.pm ? entry.pm.liters.toFixed(1) : '-'}</p>
+                    </div>
+                    <div className="min-w-0 rounded-md bg-slate-50 px-1 py-1.5 text-center">
+                      <p className="text-[9px] font-semibold text-slate-500">{t('dailyTotalLiters')}</p>
+                      <p className="text-[11px] font-bold text-slate-800">{entry.totalLiters.toFixed(1)}</p>
+                    </div>
                   </div>
+                  {!isWorker && <p className="mt-2 text-right text-xs font-black text-emerald-700">{t('amount')}: ₹{entry.totalAmount.toFixed(2)}</p>}
                 </div>
               ))}
-              {detailedData.milkEntries.length === 0 ? (
+              {dailyMilkEntries.length === 0 ? (
                 <p className="py-5 text-center text-xs italic text-slate-400">{t('noEntriesForMonth')}</p>
               ) : (
-                <div className="flex items-center justify-between gap-3 py-3">
-                  <span className="text-xs font-black uppercase text-slate-700">{t('subtotal')}</span>
-                  <span className="text-xs font-black text-slate-900">
-                    {detailedData.milkEntries.reduce((total, entry) => total + Number(entry.liters), 0).toFixed(1)} L
-                    {!isWorker && ` · ₹${totalMilkAmount.toFixed(2)}`}
-                  </span>
+                <div className="py-2.5">
+                  <div className="grid grid-cols-[1.2fr_0.8fr_0.8fr_1fr] items-center gap-1">
+                    <span className="text-[9px] font-black uppercase text-slate-700">{t('subtotal')}</span>
+                    <span className="text-center text-[11px] font-black text-amber-700">{totalAmLiters.toFixed(1)}</span>
+                    <span className="text-center text-[11px] font-black text-indigo-700">{totalPmLiters.toFixed(1)}</span>
+                    <span className="text-center text-[11px] font-black text-slate-900">{totalMilkLiters.toFixed(1)} L</span>
+                  </div>
+                  {!isWorker && <p className="mt-1 text-right text-xs font-black text-emerald-700">{t('amount')}: ₹{totalMilkAmount.toFixed(2)}</p>}
                 </div>
               )}
             </div>
@@ -1560,7 +1638,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
               {filteredBilling.map((record: any) => (
                 <tr key={record.customer_id} className="group hover:bg-emerald-50/20 transition-all">
                   <td className="px-6 md:px-8 py-4 md:py-5">
-                    <p className="font-bold text-slate-900 tracking-tight text-sm">{record.name}</p>
+                    <p className="font-bold text-slate-900 tracking-tight text-sm">{record.name || t('farmer')}</p>
                     <p className="text-[11px] text-slate-400 font-mono">
                       {record.phone ? record.phone : `#${record.customer_id}`}
                       {record.upi_id && <span className="ml-1 text-emerald-600 font-sans font-medium">({record.upi_id})</span>}
@@ -1640,8 +1718,12 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                     <div className="w-16 h-16 bg-slate-50 rounded-[2rem] flex items-center justify-center text-slate-200 mx-auto mb-4">
                       <Search size={32} />
                     </div>
-                    <p className="text-base font-display font-bold text-slate-400">{t('noRecordsFound')}</p>
-                    <p className="text-sm text-slate-300 font-medium">{t('noMilkEntriesForCycle')}</p>
+                    <p className="text-base font-display font-bold text-slate-400">
+                      {normalizedSearch ? t('noCustomersFound') : t('noRecordsFound')}
+                    </p>
+                    {!normalizedSearch && (
+                      <p className="text-sm text-slate-300 font-medium">{t('noMilkEntriesForCycle')}</p>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1660,8 +1742,14 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
             <div className="w-12 h-12 bg-slate-50 rounded-xl flex items-center justify-center text-slate-200 mx-auto mb-3">
               <Search size={24} />
             </div>
-            <p className="text-sm font-bold text-slate-400">{t('noRecords')}</p>
-            <p className="text-xs text-slate-300 mt-1">{t('noEntriesForCycle').replace('{cycle}', currentCycleInfo.shortLabel)}</p>
+            <p className="text-sm font-bold text-slate-400">
+              {normalizedSearch ? t('noCustomersFound') : t('noRecords')}
+            </p>
+            {!normalizedSearch && (
+              <p className="text-xs text-slate-300 mt-1">
+                {t('noEntriesForCycle').replace('{cycle}', currentCycleInfo.shortLabel)}
+              </p>
+            )}
           </div>
         )}
         {filteredBilling.map((record: any) => (
@@ -1673,7 +1761,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
           >
             <div className="flex items-start justify-between gap-2">
               <div>
-                <p className="font-bold text-slate-900 text-sm">{record.name}</p>
+                <p className="font-bold text-slate-900 text-sm">{record.name || t('farmer')}</p>
                 <p className="text-[11px] text-slate-400 mt-0.5">
                   {record.total_liters.toFixed(1)} {t('lSupplied')}
                   {record.upi_id && <span className="ml-1 text-emerald-600 font-mono font-medium">· {record.upi_id}</span>}

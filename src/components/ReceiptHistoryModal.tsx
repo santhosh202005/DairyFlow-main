@@ -16,6 +16,7 @@ import {
 import { motion } from 'motion/react';
 import { getReceiptHistory, formatINR, ReceiptHistoryItem } from '../utils/pdfGenerator';
 import { useTranslation } from '../i18n';
+import { normalizeSearchText } from '../utils/search';
 
 interface ReceiptHistoryModalProps {
   isOpen: boolean;
@@ -40,11 +41,13 @@ export default function ReceiptHistoryModal({ isOpen, onClose }: ReceiptHistoryM
   if (!isOpen) return null;
 
   const filteredHistory = history.filter((item) => {
-    const term = search.toLowerCase();
+    if (!item || typeof item !== 'object') return false;
+    const term = normalizeSearchText(search);
     return (
-      item.receiptNumber.toLowerCase().includes(term) ||
-      item.customerName.toLowerCase().includes(term) ||
-      item.type.toLowerCase().includes(term)
+      !term ||
+      normalizeSearchText(item.receiptNumber).includes(term) ||
+      normalizeSearchText(item.customerName).includes(term) ||
+      normalizeSearchText(item.type).includes(term)
     );
   });
 

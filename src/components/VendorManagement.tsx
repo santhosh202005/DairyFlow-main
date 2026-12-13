@@ -1,10 +1,11 @@
 import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
-  Store, Users, Milk, Plus, Edit2, Trash2, X, Eye, EyeOff,
+  Store, Users, Milk, Plus, Edit2, Trash2, X, Eye, EyeOff, Mail,
   Phone, MapPin, TrendingUp, ChevronDown, AlertTriangle, Search, ShieldCheck, ClipboardList
 } from 'lucide-react';
 import { apiFetch } from '../api';
+import { normalizeSearchText } from '../utils/search';
 import { CardGridSkeleton } from './Skeleton';
 
 
@@ -18,6 +19,8 @@ interface Vendor {
   customer_count: number;
   today_supply?: number;
   created_at: string;
+  approved_request_id?: number;
+  approved_request_email?: string;
 }
 
 interface OverviewData {
@@ -41,6 +44,8 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<Vendor | null>(null);
+  const [resendingVendorId, setResendingVendorId] = useState<number | null>(null);
+  const [emailFeedback, setEmailFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchOverview = async () => {
     setLoading(true);
@@ -138,10 +143,46 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
     }
   };
 
-  const filtered = (overview?.vendors || []).filter(v =>
-    v.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    v.username.toLowerCase().includes(searchQuery.toLowerCase())
-  );
+  const handleResendApprovalEmail = async (vendor: Vendor) => {
+    if (!vendor.approved_request_id) return;
+    setResendingVendorId(vendor.id);
+    setEmailFeedback(null);
+    try {
+      const result = await apiFetch<{
+        success: boolean;
+        emailStatus: 'sent' | 'failed' | 'not_configured';
+        message: string;
+      }>(`/api/admin/vendor-requests/${vendor.approved_request_id}/resend-email`, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer admin-token' },
+      }, { retries: 0 });
+      setEmailFeedback({
+        type: result.emailStatus === 'sent' ? 'success' : 'error',
+        text: result.message,
+      });
+    } catch (err) {
+      const errorMessage = err instanceof Error ? err.message : String(err);
+      setEmailFeedback({
+        type: 'error',
+        text: errorMessage.includes('Cannot PUT /api/admin/vendor-requests/') &&
+          errorMessage.includes('/resend-email')
+          ? 'This server version does not support email resend yet. Deploy and restart the latest backend, then try again.'
+          : errorMessage || 'Failed to resend the approval email.',
+      });
+    } finally {
+      setResendingVendorId(null);
+    }
+  };
+
+  const searchTerm = normalizeSearchText(searchQuery);
+  const filtered = (overview?.vendors || []).filter(v => {
+    if (!v || typeof v !== 'object') return false;
+    if (!searchTerm) return true;
+    return (
+      normalizeSearchText(v.name).includes(searchTerm) ||
+      normalizeSearchText(v.username).includes(searchTerm)
+    );
+  });
 
   return (
     <div className="space-y-6">
@@ -226,6 +267,18 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
         </div>
       </div>
 
+      {emailFeedback && (
+        <div
+          role="status"
+          className={`rounded-xl border px-4 py-3 text-sm font-medium ${
+            emailFeedback.type === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-800'
+          }`}
+        >
+          {emailFeedback.text}
+        </div>
+      )}
 
       {/* Vendor Cards */}
       {loading ? (
@@ -328,6 +381,24 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
                       </span>
                     </div>
                   </div>
+
+                  {vendor.approved_request_id && (
+                    <button
+                      type="button"
+                      onClick={() => handleResendApprovalEmail(vendor)}
+                      disabled={resendingVendorId !== null}
+                      aria-label={`Resend approval email only to ${vendor.approved_request_email || vendor.name}`}
+                      title={`Resend approval email only to ${vendor.approved_request_email || vendor.name}`}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs font-semibold text-emerald-700 transition-colors hover:bg-emerald-100 disabled:cursor-wait disabled:opacity-60"
+                    >
+                      <Mail size={14} />
+                      <span className="truncate">
+                        {resendingVendorId === vendor.id
+                          ? 'Sending email…'
+                          : `Resend to ${vendor.approved_request_email || vendor.name}`}
+                      </span>
+                    </button>
+                  )}
                 </div>
               </motion.div>
             ))}

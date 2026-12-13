@@ -544,6 +544,7 @@ export default function Dashboard({ customerId, vendorId, workerId, onNavigate, 
     },
     { label: t('feedCharges'), value: formatRupees(stats.monthlyFeed), icon: Package, color: 'bg-orange-500' },
     { label: t('monthlyRevenue'), value: formatRupees(stats.monthlyRevenue), icon: TrendingUp, color: 'bg-violet-500' },
+    { label: t('monthlyAdvancesGiven'), value: formatRupees(stats.monthlyAdvances), icon: Wallet, color: 'bg-blue-500' },
     { label: t('pendingPayments'), value: formatRupees(stats.pendingPayments), icon: AlertCircle, color: 'bg-amber-500' },
   ];
   const todayKey = localDateKey(new Date());
@@ -615,13 +616,13 @@ export default function Dashboard({ customerId, vendorId, workerId, onNavigate, 
                 <stat.icon size={22} className="hidden md:block" />
               </div>
               <div>
-                <p className="text-[9px] md:text-[10px] font-black text-slate-400 uppercase tracking-[0.2em] mb-1">{stat.label}</p>
-                <p className="text-xl md:text-3xl font-display font-bold text-slate-900 tracking-tight">{stat.value}</p>
+                <p className="break-words text-[9px] md:text-[10px] font-black text-slate-400 uppercase tracking-[0.12em] md:tracking-[0.2em] mb-1">{stat.label}</p>
+                <p className="break-words text-lg sm:text-xl md:text-3xl font-display font-bold text-slate-900 tracking-tight">{stat.value}</p>
               </div>
               {stat.subtext && (
-                <div className="pt-2 md:pt-4 border-t border-slate-50 flex items-center gap-2">
-                  <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                  <p className="text-[9px] md:text-[10px] font-bold text-slate-400 uppercase tracking-wider">{stat.subtext}</p>
+                <div className="min-w-0 pt-2 md:pt-4 border-t border-slate-50 flex items-start gap-2">
+                  <div className="mt-1 w-1.5 h-1.5 shrink-0 rounded-full bg-emerald-500 animate-pulse" />
+                  <p className="break-words text-[9px] md:text-[10px] font-bold text-slate-400 uppercase tracking-wider">{stat.subtext}</p>
                 </div>
               )}
             </div>

@@ -1,8 +1,7 @@
 import React, { useState } from 'react';
-import { Lock, User, LogIn, AlertCircle, Phone, Smartphone, ArrowRight, KeyRound, Eye, EyeOff, Store, CheckCircle2, Mail, MapPin, Send, ClipboardList } from 'lucide-react';
+import { Lock, User, LogIn, AlertCircle, Phone, ArrowRight, KeyRound, Eye, EyeOff, Store, CheckCircle2, Mail, MapPin, Send, ClipboardList } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useTranslation } from '../i18n';
-import { storeAuth } from '../auth';
 
 
 interface LoginProps {
@@ -25,6 +24,7 @@ interface LoginProps {
     workerName?: string,
     workerPhone?: string,
     announcementSessionToken?: string,
+    customerStatus?: 'active' | 'deactivated',
   ) => void | Promise<void>;
 }
 
@@ -41,18 +41,14 @@ export default function Login({ onLogin }: LoginProps) {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
 
-  // Customer forgot (OTP flow)
-  const [phone, setPhone] = useState('');
-  const [otp, setOtp] = useState('');
-  const [isOtpSent, setIsOtpSent] = useState(false);
-
-  // Vendor/Worker forgot (direct reset)
+  // Direct password reset
   const [resetUsername, setResetUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showNewPassword, setShowNewPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [resetSuccess, setResetSuccess] = useState(false);
+  const [isCustomerUsernameVerified, setIsCustomerUsernameVerified] = useState(false);
 
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
@@ -67,9 +63,6 @@ export default function Login({ onLogin }: LoginProps) {
 
   React.useEffect(() => {
     setForgotMode(null);
-    setIsOtpSent(false);
-    setPhone('');
-    setOtp('');
     setNewPassword('');
     setConfirmPassword('');
     setError('');
@@ -78,6 +71,7 @@ export default function Login({ onLogin }: LoginProps) {
     setShowNewPassword(false);
     setShowConfirmPassword(false);
     setResetSuccess(false);
+    setIsCustomerUsernameVerified(false);
     const params = new URLSearchParams(window.location.search);
     if (params.get('admin') === 'true' || params.get('role') === 'admin') {
       setShowAdminTab(true);
@@ -97,15 +91,13 @@ export default function Login({ onLogin }: LoginProps) {
 
   const clearForgot = () => {
     setForgotMode(null);
-    setIsOtpSent(false);
-    setPhone('');
-    setOtp('');
     setResetUsername('');
     setNewPassword('');
     setConfirmPassword('');
     setError('');
     setMessage('');
     setResetSuccess(false);
+    setIsCustomerUsernameVerified(false);
     setShowNewPassword(false);
     setShowConfirmPassword(false);
   };
@@ -191,21 +183,6 @@ export default function Login({ onLogin }: LoginProps) {
         if (!data.token || !data.role) {
           throw new Error('Login response is missing token or role');
         }
-        if (data.role.toLowerCase() === 'vendor') {
-          storeAuth({
-            token: data.token,
-            role: 'vendor',
-            announcementSessionToken: data.announcementSessionToken,
-            vendorId: data.vendorId?.toString(),
-            vendorName: data.vendorName,
-            vendorPhone: data.vendorPhone,
-            vendorAddress: data.vendorAddress,
-            profilePicture: data.profilePicture,
-          });
-          setIsLoading(false);
-          window.location.reload();
-          return;
-        }
         setIsLoading(false);
         await onLogin(
           data.token, data.role,
@@ -215,6 +192,7 @@ export default function Login({ onLogin }: LoginProps) {
           data.customerCode, data.profilePicture,
           data.workerId?.toString(), data.workerName, data.workerPhone,
           data.announcementSessionToken,
+          data.customerStatus,
         );
       } else {
         let msg = data.message || 'Invalid credentials. Please try again.';
@@ -234,62 +212,41 @@ export default function Login({ onLogin }: LoginProps) {
     }
   };
 
-  // ── Customer forgot: send OTP ──
-  const handleRequestOtp = async (e: React.FormEvent) => {
+  // ── Direct password reset ──
+  const handleVerifyCustomerUsername = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanUsername = resetUsername.trim();
+    if (!cleanUsername) {
+      setError('Enter your customer username.');
+      return;
+    }
+
     setIsLoading(true);
     setError('');
     setMessage('');
     try {
-      const response = await fetch('/api/request-otp', {
+      const response = await fetch('/api/verify-customer-username', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone }),
+        body: JSON.stringify({ username: cleanUsername }),
       });
       const data = await response.json();
       if (response.ok && data.success) {
-        setIsOtpSent(true);
-        setMessage(data.message || 'OTP sent to your registered mobile number!');
+        setResetUsername(cleanUsername);
+        setIsCustomerUsernameVerified(true);
+        setMessage(data.message || 'Username verified. You can set a new password.');
       } else {
-        setError(data.message || 'Failed to send OTP. Please make sure the number is registered.');
+        setIsCustomerUsernameVerified(false);
+        setError(data.message || 'Customer username was not found.');
       }
     } catch (err) {
-      console.error('[Login.tsx] handleRequestOtp error:', err);
-      setError(`Something went wrong: ${err instanceof Error ? err.message : String(err)}. Please check your connection.`);
+      console.error('[Login.tsx] handleVerifyCustomerUsername error:', err);
+      setError(`Unable to verify username: ${err instanceof Error ? err.message : String(err)}.`);
     } finally {
       setIsLoading(false);
     }
   };
 
-  // ── Customer forgot: reset with OTP ──
-  const handleCustomerReset = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsLoading(true);
-    setError('');
-    setMessage('');
-    try {
-      const response = await fetch('/api/reset-password', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone, otp, newPassword }),
-      });
-      const data = await response.json();
-      if (response.ok && data.success) {
-        setResetSuccess(true);
-        setMessage('Password reset successfully! You can now log in with your new password.');
-        setTimeout(() => { clearForgot(); }, 3000);
-      } else {
-        setError(data.message || 'Failed to reset password.');
-      }
-    } catch (err) {
-      console.error('[Login.tsx] handleCustomerReset error:', err);
-      setError(`Something went wrong: ${err instanceof Error ? err.message : String(err)}. Please check your connection.`);
-    } finally {
-      setIsLoading(false);
-    }
-  };
-
-  // ── Vendor / Worker forgot: direct reset ──
   const handleDirectReset = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newPassword !== confirmPassword) {
@@ -315,7 +272,12 @@ export default function Login({ onLogin }: LoginProps) {
         setMessage(data.message || 'Password reset successfully!');
         setTimeout(() => { clearForgot(); }, 3000);
       } else {
-        setError(data.message || 'Failed to reset password.');
+        const responseMessage = typeof data.message === 'string' ? data.message : '';
+        const isOldCustomerResetRoute = forgotMode === 'customer' &&
+          responseMessage.toLowerCase().includes('only vendor and worker accounts support direct reset');
+        setError(isOldCustomerResetRoute
+          ? 'The live server does not support customer password reset yet. Deploy and restart the latest backend, then try again.'
+          : responseMessage || 'Failed to reset password.');
       }
     } catch (err) {
       console.error('[Login.tsx] handleDirectReset error:', err);
@@ -391,9 +353,9 @@ export default function Login({ onLogin }: LoginProps) {
           <AnimatePresence>
             {error && (
               <motion.div initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }}
-                className="bg-red-50 text-red-600 p-4 rounded-xl flex items-center gap-3 text-sm border border-red-100 mb-6">
-                <AlertCircle size={18} />
-                {error}
+                className="mb-6 flex min-w-0 items-start gap-3 rounded-xl border border-red-100 bg-red-50 p-3 text-sm text-red-600 sm:p-4">
+                <AlertCircle size={18} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">{error}</span>
               </motion.div>
             )}
           </AnimatePresence>
@@ -402,90 +364,22 @@ export default function Login({ onLogin }: LoginProps) {
           <AnimatePresence>
             {message && (
               <motion.div initial={{ opacity: 0, x: -10 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }}
-                className="bg-emerald-50 text-emerald-700 p-4 rounded-xl flex items-center gap-3 text-sm border border-emerald-100 mb-6">
-                {resetSuccess ? <CheckCircle2 size={18} /> : <Smartphone size={18} />}
-                {message}
+                className="mb-6 flex min-w-0 items-start gap-3 rounded-xl border border-emerald-100 bg-emerald-50 p-3 text-sm text-emerald-700 sm:p-4">
+                {resetSuccess ? <CheckCircle2 size={18} className="mt-0.5 shrink-0" /> : <KeyRound size={18} className="mt-0.5 shrink-0" />}
+                <span className="min-w-0 break-words">{message}</span>
               </motion.div>
             )}
           </AnimatePresence>
 
           <AnimatePresence mode="wait">
             {/* ──────────────────────────────────────────
-                FORGOT PASSWORD — CUSTOMER (OTP flow)
+                FORGOT PASSWORD — DIRECT RESET
             ────────────────────────────────────────── */}
-            {forgotMode === 'customer' && (
-              <motion.div key="forgot-customer" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }}
-                className="space-y-6">
-                <div className="flex items-center gap-3 p-3 bg-slate-50 rounded-xl border border-slate-200">
-                  <span className="text-2xl">🌾</span>
-                  <div>
-                    <p className="font-bold text-slate-800 text-sm">Customer Password Reset</p>
-                    <p className="text-xs text-slate-500">Verify with your registered phone number</p>
-                  </div>
-                </div>
-
-                {!isOtpSent ? (
-                  <form onSubmit={handleRequestOtp} className="space-y-5">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center gap-2">
-                        <Phone size={15} /> Registered Phone Number
-                      </label>
-                      <input required type="tel" value={phone} onChange={(e) => setPhone(e.target.value)}
-                        placeholder="Enter 10-digit mobile number"
-                        className="w-full p-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all" />
-                    </div>
-                    <button type="submit" disabled={isLoading || !phone}
-                      className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2 disabled:opacity-70">
-                      {isLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <>{t('getOtp')} <ArrowRight size={20} /></>}
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handleCustomerReset} className="space-y-4">
-                    <div>
-                      <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center gap-2">
-                        <KeyRound size={15} /> OTP Code
-                      </label>
-                      <input required type="text" value={otp} onChange={(e) => setOtp(e.target.value)}
-                        placeholder="6-digit OTP" maxLength={6}
-                        className="w-full p-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-center tracking-widest text-lg font-bold" />
-                    </div>
-                    <div>
-                      <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center gap-2">
-                        <Lock size={15} /> New Password
-                      </label>
-                      <div className="relative">
-                        <input required type={showNewPassword ? 'text' : 'password'} value={newPassword}
-                          onChange={(e) => setNewPassword(e.target.value)} placeholder="Enter new password"
-                          className="w-full p-3 pr-12 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all" />
-                        <button type="button" onClick={() => setShowNewPassword(!showNewPassword)}
-                          className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-emerald-600 transition-colors p-1" tabIndex={-1}>
-                          {showNewPassword ? <EyeOff size={20} /> : <Eye size={20} />}
-                        </button>
-                      </div>
-                    </div>
-                    <button type="submit" disabled={isLoading || otp.length < 4 || !newPassword}
-                      className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2 disabled:opacity-70">
-                      {isLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <><KeyRound size={20} /> Reset Password</>}
-                    </button>
-                  </form>
-                )}
-
-                <div className="text-center">
-                  <button onClick={clearForgot} className="text-sm text-slate-500 hover:text-emerald-600 font-medium transition-colors">
-                    ← Back to Login
-                  </button>
-                </div>
-              </motion.div>
-            )}
-
-            {/* ──────────────────────────────────────────
-                FORGOT PASSWORD — VENDOR / WORKER (Direct)
-            ────────────────────────────────────────── */}
-            {(forgotMode === 'vendor' || forgotMode === 'worker') && (
+            {forgotMode && (
               <motion.div key="forgot-direct" initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0 }}
                 className="space-y-5">
-                <div className={`flex items-center gap-3 p-3 rounded-xl border ${forgotMode === 'vendor' ? 'bg-emerald-50 border-emerald-100' : 'bg-blue-50 border-blue-100'}`}>
-                  <span className="text-2xl">{forgotMode === 'vendor' ? '🏪' : '👷'}</span>
+                <div className={`flex items-center gap-3 p-3 rounded-xl border ${forgotMode === 'worker' ? 'bg-blue-50 border-blue-100' : 'bg-emerald-50 border-emerald-100'}`}>
+                  <span className="text-2xl">{forgotMode === 'customer' ? '🌾' : forgotMode === 'vendor' ? '🏪' : '👷'}</span>
                   <div>
                     <p className="font-bold text-slate-800 text-sm capitalize">{forgotMode} Password Reset</p>
                     <p className="text-xs text-slate-500">Enter your username and set a new password</p>
@@ -501,16 +395,37 @@ export default function Login({ onLogin }: LoginProps) {
                     <p className="text-slate-500 text-sm mt-1">Redirecting to login...</p>
                   </div>
                 ) : (
-                  <form onSubmit={handleDirectReset} className="space-y-4">
+                  <form
+                    onSubmit={forgotMode === 'customer' && !isCustomerUsernameVerified
+                      ? handleVerifyCustomerUsername
+                      : handleDirectReset}
+                    className="space-y-4"
+                  >
                     <div>
                       <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center gap-2">
-                        <User size={15} /> {forgotMode === 'vendor' ? 'Vendor' : 'Worker'} Username
+                        <User size={15} /> {forgotMode === 'customer' ? 'Customer' : forgotMode === 'vendor' ? 'Vendor' : 'Worker'} Username
                       </label>
-                      <input required type="text" value={resetUsername} onChange={(e) => setResetUsername(e.target.value)}
+                      <input required type="text" value={resetUsername} onChange={(e) => {
+                        setResetUsername(e.target.value);
+                        if (forgotMode === 'customer') {
+                          setIsCustomerUsernameVerified(false);
+                          setNewPassword('');
+                          setConfirmPassword('');
+                          setError('');
+                          setMessage('');
+                        }
+                      }}
                         placeholder={`Enter your ${forgotMode} username`}
                         className="w-full p-3 rounded-xl border border-slate-200 focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all" />
                     </div>
 
+                    {forgotMode === 'customer' && !isCustomerUsernameVerified ? (
+                      <button type="submit" disabled={isLoading || !resetUsername.trim()}
+                        className="w-full bg-emerald-600 text-white py-4 rounded-xl font-bold hover:bg-emerald-700 transition-all shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2 disabled:opacity-70">
+                        {isLoading ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" /> : <><User size={20} /> Verify Username</>}
+                      </button>
+                    ) : (
+                    <>
                     <div>
                       <label className="block text-sm font-medium text-slate-700 mb-1.5 flex items-center gap-2">
                         <Lock size={15} /> New Password
@@ -553,6 +468,8 @@ export default function Login({ onLogin }: LoginProps) {
                         ? <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
                         : <><KeyRound size={20} /> Reset Password</>}
                     </button>
+                    </>
+                    )}
                   </form>
                 )}
 

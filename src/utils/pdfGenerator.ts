@@ -3,6 +3,7 @@ import autoTable, { applyPlugin } from 'jspdf-autotable';
 import { Capacitor } from '@capacitor/core';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { Share } from '@capacitor/share';
+import { groupMilkEntriesByDate } from './milkEntryGrouping';
 
 // Ensure autoTable plugin is registered on jsPDF
 try {
@@ -44,6 +45,7 @@ export interface MilkPaymentReceiptData {
   customerName: string;
   customerId: string;
   customerPhone?: string;
+  milkRate?: number;
   cycleLabel: string; // e.g. "1-10 Oct 2025 (Cycle 1)"
   startDate: string;
   endDate: string;
@@ -69,6 +71,7 @@ export interface MonthlyBillData {
   customerName: string;
   customerId: string;
   customerPhone?: string;
+  milkRate?: number;
   customerUpiId?: string;
   cycleLabel: string;
   startDate: string;
@@ -113,7 +116,7 @@ export interface MonthlyBillData {
   netCattleFeed: number;
   finalPayable: number;
   advanceBalance: number;
-  previousBalance?: number;
+  previousMonthAdvanceBalance: number;
 }
 
 export interface CattleFeedStatementData {
@@ -122,6 +125,7 @@ export interface CattleFeedStatementData {
   businessPhone: string;
   customerName: string;
   customerId: string;
+  milkRate?: number;
   cycleLabel: string;
   feedPurchases: Array<{
     date: string;
@@ -147,6 +151,7 @@ export interface PaymentReceiptData {
   businessPhone: string;
   customerName: string;
   customerId: string;
+  milkRate?: number;
   paymentDate: string;
   paymentAmount: number;
   paymentMode: string; // 'cash' | 'upi' | 'bank_transfer'
@@ -828,6 +833,7 @@ interface CustomerCardOptions {
   customerName: string;
   customerId: string;
   customerPhone?: string;
+  milkRate?: number;
   customerUpiId?: string;
   cycleLabel?: string;
   startDate?: string;
@@ -848,20 +854,23 @@ function drawCustomerCard(doc: jsPDF, startY: number, opts: CustomerCardOptions)
   const leftWidth = compact ? cardWidth / 2 - 10 : 88;
   const rightX = compact ? marginX + cardWidth / 2 + 4 : 112;
   const customerName = opts.customerName || 'N/A';
-  doc.setFont('NotoSans', 'bold');
-  doc.setFontSize(compact ? 8 : 10);
-  const customerNameLines = compact
-    ? doc.splitTextToSize(customerName, leftWidth)
-    : doc.splitTextToSize(customerName, leftWidth).slice(0, 3);
+  const detailFontSize = compact ? 6.5 : 7;
+  const detailLineHeight = compact ? 3.2 : 4;
   doc.setFont('NotoSans', 'normal');
-  doc.setFontSize(compact ? 6.5 : 7);
+  doc.setFontSize(detailFontSize);
+  const customerNameLines = doc.splitTextToSize(`Customer Name: ${customerName}`, leftWidth);
   const idText = `Customer ID: ${opts.customerId || 'N/A'}`;
-  const phoneText = opts.customerPhone ? `  |  Phone: ${opts.customerPhone}` : '';
-  const customerMetaLines = doc.splitTextToSize(`${idText}${phoneText}`, leftWidth);
-  const customerMeta = compact ? customerMetaLines : customerMetaLines.slice(0, 2);
-  const cardHeight = compact
-    ? Math.max(25, 13 + customerNameLines.length * 3.2 + customerMeta.length * 3)
-    : 32;
+  const customerIdLines = doc.splitTextToSize(idText, leftWidth);
+  const customerPhoneLines = opts.customerPhone
+    ? doc.splitTextToSize(`Phone: ${opts.customerPhone}`, leftWidth)
+    : [];
+  const customerDetailsLineCount = customerNameLines.length + customerIdLines.length + customerPhoneLines.length;
+  const detailsStartY = startY + (compact ? 10 : 11);
+  const rateBoxY = detailsStartY + customerDetailsLineCount * detailLineHeight + (compact ? 1 : 2);
+  const rateBoxHeight = compact ? 8 : 10;
+  const cardHeight = opts.milkRate !== undefined
+    ? Math.max(compact ? 32 : 39, rateBoxY - startY + rateBoxHeight + (compact ? 3 : 4))
+    : Math.max(compact ? 25 : 32, rateBoxY - startY + (compact ? 2 : 3));
   doc.setFillColor(255, 255, 255);
   doc.setDrawColor(0, 0, 0);
   doc.setLineWidth(0.4);
@@ -878,16 +887,31 @@ function drawCustomerCard(doc: jsPDF, startY: number, opts: CustomerCardOptions)
   doc.setTextColor(0, 0, 0);
   doc.text('CUSTOMER DETAILS', leftX, startY + (compact ? 5 : 5.5));
 
-  doc.setFont('NotoSans', 'bold');
-  doc.setFontSize(compact ? 8 : 10);
-  doc.setTextColor(0, 0, 0);
-  doc.text(customerNameLines, leftX, startY + (compact ? 10 : 11));
-
   doc.setFont('NotoSans', 'normal');
-  doc.setFontSize(compact ? 6.5 : 7);
+  doc.setFontSize(detailFontSize);
   doc.setTextColor(0, 0, 0);
-  const customerMetaY = startY + (compact ? 10 + customerNameLines.length * 3.2 : (customerNameLines.length > 1 ? 23 : 18));
-  doc.text(customerMeta, leftX, customerMetaY);
+  let detailY = detailsStartY;
+  doc.text(customerNameLines, leftX, detailY);
+  detailY += customerNameLines.length * detailLineHeight;
+  doc.text(customerIdLines, leftX, detailY);
+  detailY += customerIdLines.length * detailLineHeight;
+  if (customerPhoneLines.length > 0) {
+    doc.text(customerPhoneLines, leftX, detailY);
+  }
+
+  if (opts.milkRate !== undefined && Number.isFinite(opts.milkRate)) {
+    const rateBoxWidth = Math.min(leftWidth, compact ? 69 : 76);
+    doc.setFillColor(232, 248, 240);
+    doc.setDrawColor(34, 139, 87);
+    doc.setLineWidth(0.35);
+    doc.roundedRect(leftX - 1, rateBoxY, rateBoxWidth, rateBoxHeight, 1.2, 1.2, 'FD');
+    doc.setFont('NotoSans', 'bold');
+    doc.setFontSize(compact ? 6 : 6.5);
+    doc.setTextColor(22, 101, 52);
+    doc.text('MILK RATE', leftX + 1.5, rateBoxY + (compact ? 3 : 3.5));
+    doc.setFontSize(compact ? 8 : 9);
+    drawCurrencyText(doc, `${formatINR(opts.milkRate, 2)} / Litre`, leftX + 1.5, rateBoxY + (compact ? 6.5 : 8));
+  }
 
   // Right Column: Cycle & Dates
   doc.setFont('NotoSans', 'bold');
@@ -1031,6 +1055,7 @@ export async function generateMilkPaymentReceipt(
       customerName: data.customerName,
       customerId: data.customerId,
       customerPhone: data.customerPhone,
+      milkRate: data.milkRate,
       cycleLabel: data.cycleLabel,
       startDate: data.startDate,
       endDate: data.endDate,
@@ -1040,35 +1065,39 @@ export async function generateMilkPaymentReceipt(
     currentY = drawSectionTitle(doc, 'Milk Supply Entries', currentY);
 
     // 4. Milk Entries Table
-    const tableBody = (data.milkEntries && data.milkEntries.length > 0)
-      ? data.milkEntries.map((e) => [
-          formatDisplayDate(e.date),
-          e.shift,
-          Number(e.liters).toFixed(2),
-          formatINR(e.rate, 2),
-          formatINR(e.amount, 2),
+    const dailyMilkEntries = groupMilkEntriesByDate(data.milkEntries || []);
+    const totalAmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.am?.liters || 0), 0);
+    const totalPmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.pm?.liters || 0), 0);
+    const totalMilkLiters = totalAmLiters + totalPmLiters;
+    const tableBody = dailyMilkEntries.length > 0
+      ? dailyMilkEntries.map((entry) => [
+          formatDisplayDate(entry.date),
+          entry.am ? Number(entry.am.liters).toFixed(2) : '-',
+          entry.pm ? Number(entry.pm.liters).toFixed(2) : '-',
+          entry.totalLiters.toFixed(2),
+          formatINR(entry.totalAmount, 2),
         ])
-      : [['-', '-', '0.00', '₹ 0.00', '₹ 0.00']];
+      : [['-', '-', '-', '0.00', '₹ 0.00']];
 
     const finalY = runAutoTable(doc, {
       startY: currentY,
-      head: [['Date', 'Shift', 'Qty (L)', 'Rate (₹/L)', 'Amount (₹)']],
+      head: [['Date', 'AM (L)', 'PM (L)', 'Total (L)', 'Amount (₹)']],
       body: tableBody,
       foot: [
         [
           'Total Milk Supply',
-          '',
-          `${Number(data.totalLiters || 0).toFixed(2)} L`,
-          '',
+          `${totalAmLiters.toFixed(2)} L`,
+          `${totalPmLiters.toFixed(2)} L`,
+          `${totalMilkLiters.toFixed(2)} L`,
           formatINR(data.totalMilkAmount, 2),
         ],
       ],
       columnStyles: {
         0: { cellWidth: 38 },
-        1: { cellWidth: 24, halign: 'center' },
+        1: { cellWidth: 35, halign: 'right' },
         2: { cellWidth: 35, halign: 'right' },
-        3: { cellWidth: 38, halign: 'right' },
-        4: { cellWidth: 47, halign: 'right' },
+        3: { cellWidth: 35, halign: 'right' },
+        4: { cellWidth: 39, halign: 'right' },
       },
       footStyles: {
         fillColor: [255, 255, 255],
@@ -1225,6 +1254,7 @@ export async function generateMonthlyBill(
       customerName: data.customerName,
       customerId: data.customerId,
       customerPhone: data.customerPhone,
+      milkRate: data.milkRate,
       customerUpiId: data.customerUpiId,
       cycleLabel: data.cycleLabel,
       startDate: data.startDate,
@@ -1233,29 +1263,27 @@ export async function generateMonthlyBill(
     });
 
     currentY = drawSectionTitle(doc, 'Milk Supply Details', currentY);
-    const totalMilkLiters = data.milkEntries?.reduce((sum, e) => sum + (Number(e.liters) || 0), 0) || 0;
-    const milkRows = data.milkEntries?.length
-      ? data.milkEntries.map((entry) => [
+    const dailyMilkEntries = groupMilkEntriesByDate(data.milkEntries || []);
+    const totalAmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.am?.liters || 0), 0);
+    const totalPmLiters = dailyMilkEntries.reduce((total, entry) => total + (entry.pm?.liters || 0), 0);
+    const totalMilkLiters = totalAmLiters + totalPmLiters;
+    const milkRows = dailyMilkEntries.length
+      ? dailyMilkEntries.map((entry) => [
           formatDisplayDate(entry.date),
-          entry.shift,
-          Number(entry.liters).toFixed(2),
-          formatINR(entry.rate, 2),
-          formatINR(entry.amount, 2),
+          entry.am ? entry.am.liters.toFixed(2) : '-',
+          entry.pm ? entry.pm.liters.toFixed(2) : '-',
+          entry.totalLiters.toFixed(2),
+          formatINR(entry.totalAmount, 2),
         ])
       : [['No milk entries recorded for this period', '', '', '', '']];
 
     const summaryRows = [
       { label: 'Total Milk Supply', value: formatINR(data.totalMilkAmount, 2) },
-      { label: 'Total Cash Advances', value: formatINR(data.totalCashAdvances, 2) },
-      { label: 'Bill Deductions', value: `- ${formatINR(data.totalBillDeductions, 2)}` },
+      { label: 'Previous Month Advance Balance', value: formatINR(data.previousMonthAdvanceBalance, 2) },
+      { label: 'Current Month Cash Advances', value: formatINR(data.totalCashAdvances, 2) },
+      { label: 'Bill Deductions', value: formatINR(data.totalBillDeductions, 2) },
       { label: 'Net Cattle Feed Charges', value: formatINR(data.netCattleFeed, 2) },
     ];
-    if (data.previousBalance !== undefined && Number.isFinite(data.previousBalance)) {
-      summaryRows.push({
-        label: 'Previous Balance',
-        value: formatINR(data.previousBalance, 2),
-      });
-    }
 
     const pageWidth = doc.internal.pageSize.getWidth();
     const pageHeight = doc.internal.pageSize.getHeight();
@@ -1270,13 +1298,13 @@ export async function generateMonthlyBill(
 
     const finalY = runAutoTable(doc, {
       startY: currentY,
-      head: [['Date', 'Shift', 'Qty (L)', 'Rate (₹/L)', 'Amount (₹)']],
+      head: [['Date', 'AM (L)', 'PM (L)', 'Total (L)', 'Amount (₹)']],
       body: milkRows,
       foot: [[
         'TOTAL MILK SUPPLY',
-        '',
+        `${totalAmLiters.toFixed(2)} L`,
+        `${totalPmLiters.toFixed(2)} L`,
         `${totalMilkLiters.toFixed(2)} L`,
-        '',
         formatINR(data.totalMilkAmount, 2),
       ]],
       showHead: 'everyPage',
@@ -1286,10 +1314,10 @@ export async function generateMonthlyBill(
       margin: { left: marginX, right: marginX, top: 16, bottom: 18 },
       columnStyles: {
         0: { cellWidth: 40, halign: 'left' },
-        1: { cellWidth: 20, halign: 'center' },
-        2: { cellWidth: 31, halign: 'right' },
-        3: { cellWidth: 42, halign: 'right' },
-        4: { cellWidth: 57, halign: 'right' },
+        1: { cellWidth: 35, halign: 'right' },
+        2: { cellWidth: 35, halign: 'right' },
+        3: { cellWidth: 35, halign: 'right' },
+        4: { cellWidth: 45, halign: 'right' },
       },
       styles: {
         font: 'NotoSans',
@@ -1365,9 +1393,9 @@ export async function generateMonthlyBill(
     doc.setTextColor(0, 0, 0);
     const notes = [
       'Milk earnings use recorded quantities and rates.',
-      'Cash advances are shown separately; they are not deducted twice.',
-      'Feed charges and bill deductions follow the recorded billing calculations.',
-      'Previous and remaining balances are carried forward as recorded.',
+      'Settlement deducts current-month advances, bill deductions, and net feed charges.',
+      'Prior-month advance balance carries forward until adjusted.',
+      'Current-month advances and adjustments determine the closing advance balance.',
     ];
     let noteY = summaryY + 11;
     notes.forEach((note) => {
@@ -1505,6 +1533,7 @@ export async function generateCattleFeedStatement(
     currentY = drawCustomerCard(doc, currentY, {
       customerName: data.customerName,
       customerId: data.customerId,
+      milkRate: data.milkRate,
       cycleLabel: data.cycleLabel,
       extraFieldLabel: 'Billing Period',
       extraFieldValue: data.cycleLabel,
@@ -1715,6 +1744,7 @@ export async function generatePaymentReceipt(
     currentY = drawCustomerCard(doc, currentY, {
       customerName: data.customerName,
       customerId: data.customerId,
+      milkRate: data.milkRate,
       extraFieldLabel: 'Payment Date',
       extraFieldValue: formatDisplayDate(data.paymentDate),
     });

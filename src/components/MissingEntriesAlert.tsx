@@ -25,6 +25,47 @@ export function formatMissingDate(dateStr?: string): string {
   });
 }
 
+function filterMissingEntriesToCurrentMonth(data: MissingEntriesResponse): MissingEntriesResponse {
+  const todayDate = data.todayIST || data.date || getLocalDateKey();
+  const monthKey = todayDate.slice(0, 7);
+  const yesterday = new Date(`${todayDate}T00:00:00Z`);
+  yesterday.setUTCDate(yesterday.getUTCDate() - 1);
+  const yesterdayDate = yesterday.toISOString().slice(0, 10);
+  const entries = (Array.isArray(data.entries) ? data.entries : []).filter(
+    entry => Boolean(entry?.date && entry.date.slice(0, 7) === monthKey),
+  );
+  const groups: NonNullable<MissingEntriesResponse['groups']> = {
+    today: [],
+    yesterday: [],
+    older: [],
+  };
+
+  for (const entry of entries) {
+    const group = entry.group ||
+      (entry.date === todayDate ? 'today' : entry.date === yesterdayDate ? 'yesterday' : 'older');
+    groups[group].push(entry);
+  }
+
+  const amMissingCount = groups.today.filter(entry => entry.shift === 'AM').length;
+  const pmMissingCount = groups.today.filter(entry => entry.shift === 'PM').length;
+  const count = entries.length;
+
+  return {
+    ...data,
+    count,
+    totalCount: count,
+    todayCount: groups.today.length,
+    yesterdayCount: groups.yesterday.length,
+    olderCount: groups.older.length,
+    groups,
+    entries,
+    amMissing: amMissingCount > 0,
+    pmMissing: pmMissingCount > 0,
+    amMissingCount,
+    pmMissingCount,
+  };
+}
+
 const getLocalizedAnnouncementCategory = (category: string, t: (key: string) => string) => {
   const keys: Record<string, string> = {
     'Milk Delivery Update': 'milkDeliveryUpdate',
@@ -70,7 +111,7 @@ export function useMissingEntries({ token, role, customerId, vendorId }: UseMiss
       const res = await apiFetch<MissingEntriesResponse>(url, {
         headers: { Authorization: `Bearer ${token}` },
       });
-      setData(res);
+      setData(filterMissingEntriesToCurrentMonth(res));
     } catch (err) {
       console.error('[useMissingEntries] Failed to fetch:', err);
     } finally {

@@ -26,6 +26,9 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
   const [savingCustomerId, setSavingCustomerId] = useState<string | null>(null);
   const [deletingReductionCustomerId, setDeletingReductionCustomerId] = useState<string | null>(null);
   const [editingReductionCustomerId, setEditingReductionCustomerId] = useState<string | null>(null);
+  const [purchaseToDelete, setPurchaseToDelete] = useState<FeedPurchase | null>(null);
+  const [isDeletingPurchase, setIsDeletingPurchase] = useState(false);
+  const [purchaseDeleteError, setPurchaseDeleteError] = useState<string | null>(null);
   
   const [isTypeModalOpen, setIsTypeModalOpen] = useState(false);
   const [isPurchaseModalOpen, setIsPurchaseModalOpen] = useState(false);
@@ -158,22 +161,34 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
     }
   };
 
-  const handleDeletePurchase = async (id: string) => {
-    if (!window.confirm(t('confirmDeleteFeedPurchase'))) return;
+  const handleDeletePurchase = (id: string) => {
+    const purchase = purchases.find(item => String(item.id) === String(id));
+    if (!purchase) return;
+    setPurchaseDeleteError(null);
+    setPurchaseToDelete(purchase);
+  };
+
+  const confirmDeletePurchase = async () => {
+    if (!purchaseToDelete || isDeletingPurchase) return;
+    const purchase = purchaseToDelete;
     const previousPurchases = [...purchases];
-    setPurchases(prev => prev.filter(p => p.id !== id));
+    setIsDeletingPurchase(true);
+    setPurchases(prev => prev.filter(p => String(p.id) !== String(purchase.id)));
     try {
-      const response = await fetch(`/api/feed-purchases/${id}`, { method: 'DELETE' });
+      const response = await fetch(`/api/feed-purchases/${purchase.id}`, { method: 'DELETE' });
       if (response.ok) {
+        setPurchaseToDelete(null);
+        setPurchaseDeleteError(null);
         fetchPurchases();
       } else {
-        setPurchases(previousPurchases);
         const data = await response.json();
-        alert(data.message || t('failedDeleteFeedPurchase'));
+        throw new Error(data.message || t('failedDeleteFeedPurchase'));
       }
     } catch (err) {
       setPurchases(previousPurchases);
-      alert(t('serverConnectionError'));
+      setPurchaseDeleteError(err instanceof Error ? err.message : t('serverConnectionError'));
+    } finally {
+      setIsDeletingPurchase(false);
     }
   };
 
@@ -847,6 +862,67 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
           </div>
         )}
       </AnimatePresence>
+
+      {purchaseToDelete && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/50 p-4">
+          <motion.div
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="feed-purchase-delete-title"
+            aria-describedby="feed-purchase-delete-message"
+            aria-busy={isDeletingPurchase}
+            initial={{ opacity: 0, scale: 0.96, y: 8 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            className="w-full max-w-md overflow-hidden rounded-2xl bg-white shadow-2xl"
+          >
+            <div className="p-5 sm:p-6">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-rose-50 text-rose-600">
+                  <Trash2 size={20} />
+                </div>
+                <div>
+                  <h3 id="feed-purchase-delete-title" className="text-base font-bold text-slate-900">
+                    {t('deleteFeedPurchase')}?
+                  </h3>
+                  <p id="feed-purchase-delete-message" className="mt-2 text-sm leading-6 text-slate-600">
+                    {t('confirmDeleteFeedPurchase')}
+                  </p>
+                  <p className="mt-2 rounded-lg bg-slate-50 px-3 py-2 text-sm font-semibold text-slate-700">
+                    {purchaseToDelete.feed_name} · {purchaseToDelete.quantity} {t('sacks')}
+                    {purchaseToDelete.date ? ` · ${purchaseToDelete.date}` : ''}
+                  </p>
+                </div>
+              </div>
+              {purchaseDeleteError && (
+                <p role="alert" className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2.5 text-sm font-medium text-rose-700">
+                  {purchaseDeleteError}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-col-reverse gap-2 border-t border-slate-100 bg-slate-50 p-4 sm:flex-row sm:justify-end">
+              <button
+                type="button"
+                disabled={isDeletingPurchase}
+                onClick={() => {
+                  setPurchaseToDelete(null);
+                  setPurchaseDeleteError(null);
+                }}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 transition-colors hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {t('cancel')}
+              </button>
+              <button
+                type="button"
+                disabled={isDeletingPurchase}
+                onClick={() => void confirmDeletePurchase()}
+                className="rounded-xl bg-rose-600 px-4 py-2.5 text-sm font-bold text-white transition-colors hover:bg-rose-700 disabled:cursor-wait disabled:opacity-60"
+              >
+                {isDeletingPurchase ? 'Deleting...' : t('delete')}
+              </button>
+            </div>
+          </motion.div>
+        </div>
+      )}
     </div>
   );
 }

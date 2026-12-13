@@ -1,8 +1,78 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { Plus, Trash2, Wallet, User, Calendar, IndianRupee, QrCode, CreditCard, Banknote } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Advance, Customer } from '../types';
 import { useTranslation } from '../i18n';
+
+const getLocalDateString = (date = new Date()) => {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+};
+
+const isValidLedgerDate = (value: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const parsed = new Date(year, month - 1, day);
+  return parsed.getFullYear() === year && parsed.getMonth() === month - 1 && parsed.getDate() === day;
+};
+
+const normalizeAdvances = (data: unknown): Advance[] => {
+  if (!Array.isArray(data)) return [];
+
+  return data.flatMap((value: unknown, index: number) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      console.warn(`[Advances] Skipping invalid transaction at index ${index}.`);
+      return [];
+    }
+
+    const record = value as Record<string, unknown>;
+    const id = record.id;
+    const customerId = record.customer_id;
+    const date = record.date;
+    const amount =
+      typeof record.amount === 'number'
+        ? record.amount
+        : typeof record.amount === 'string' && record.amount.trim()
+          ? Number(record.amount)
+          : Number.NaN;
+
+    if (
+      (typeof id !== 'string' && typeof id !== 'number') ||
+      (typeof customerId !== 'string' && typeof customerId !== 'number') ||
+      String(id).trim() === '' ||
+      String(customerId).trim() === '' ||
+      (typeof id === 'number' && !Number.isFinite(id)) ||
+      (typeof customerId === 'number' && !Number.isFinite(customerId)) ||
+      typeof date !== 'string' ||
+      !isValidLedgerDate(date) ||
+      !Number.isFinite(amount) ||
+      (record.type !== 'advance' && record.type !== 'deduction')
+    ) {
+      console.warn(`[Advances] Skipping malformed transaction at index ${index}.`);
+      return [];
+    }
+
+    return [{
+      id: String(id),
+      customer_id: String(customerId),
+      customer_name: typeof record.customer_name === 'string' ? record.customer_name : '',
+      date,
+      amount: Math.abs(amount),
+      type: record.type,
+      created_at: typeof record.created_at === 'string' ? record.created_at : '',
+    }];
+  });
+};
+
+const formatCurrency = (amount: number) =>
+  `₹${Math.round(Number.isFinite(amount) ? amount : 0).toLocaleString('en-IN')}`;
+
+const toSafeNumber = (value: unknown) => {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+  return Number.isFinite(parsed) ? parsed : 0;
+};
 
 interface AdvancesProps {
   customerId?: string;
@@ -12,15 +82,16 @@ interface AdvancesProps {
 }
 
 export default function Advances({ customerId, vendorId, isAdmin = true, isVendor = false }: AdvancesProps) {
-  const { t } = useTranslation();
+  const { t, lang } = useTranslation();
   const [advances, setAdvances] = useState<Advance[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
-  const [globalStats, setGlobalStats] = useState<any>(null);
+  const [selectedMonth, setSelectedMonth] = useState(() => getLocalDateString().slice(0, 7));
+  const currentMonth = getLocalDateString().slice(0, 7);
 
   const [formData, setFormData] = useState({
     customer_id: customerId ? customerId.toString() : '',
-    date: new Date().toISOString().split('T')[0],
+    date: getLocalDateString(),
     amount: '',
     type: 'advance'
   });
@@ -41,16 +112,36 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
     fetchCustomerCredits();
     if (isAdmin || isVendor) {
       fetchCustomers();
-      const statsUrl = vendorId ? `/api/stats?vendorId=${vendorId}` : '/api/stats';
-      fetch(statsUrl)
-        .then(res => res.json())
-        .then(data => setGlobalStats(data));
-    } else if (customerId) {
-      fetch(`/api/stats?customerId=${customerId}`)
-        .then(res => res.json())
-        .then(data => setGlobalStats(data));
     }
   }, [customerId, vendorId, isAdmin, isVendor]);
+
+  const monthlyLedger = useMemo(
+    () => advances.filter(advance => advance.date.slice(0, 7) === selectedMonth),
+    [advances, selectedMonth]
+  );
+  const openingBalance = useMemo(
+    () => advances.reduce((balance, advance) => {
+      if (advance.date.slice(0, 7) >= selectedMonth) return balance;
+      return balance + (advance.type === 'advance' ? advance.amount : -advance.amount);
+    }, 0),
+    [advances, selectedMonth]
+  );
+  const newAdvances = useMemo(
+    () => monthlyLedger.reduce((total, advance) =>
+      total + (advance.type === 'advance' ? advance.amount : 0), 0),
+    [monthlyLedger]
+  );
+  const repaidAmount = useMemo(
+    () => monthlyLedger.reduce((total, advance) =>
+      total + (advance.type === 'deduction' ? advance.amount : 0), 0),
+    [monthlyLedger]
+  );
+  const grossAdvances = openingBalance + newAdvances;
+  const closingBalance = grossAdvances - repaidAmount;
+  const selectedMonthLabel = new Date(`${selectedMonth}-01T00:00:00`).toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-IN', {
+    month: 'long',
+    year: 'numeric',
+  });
 
   const fetchCustomerCredits = () => {
     let url = '/api/customer-credits';
@@ -59,7 +150,7 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
     const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
     fetch(url, { headers })
       .then(res => res.ok ? res.json() : [])
-      .then(data => setCustomerCredits(data))
+      .then(data => setCustomerCredits(Array.isArray(data) ? data : []))
       .catch(() => setCustomerCredits([]));
   };
 
@@ -67,7 +158,21 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
     if ((isAdmin || isVendor) && formData.customer_id) {
       fetch(`/api/stats?customerId=${formData.customer_id}`)
         .then(res => res.json())
-        .then(data => setCustomerStats(data))
+        .then((data: unknown) => {
+          if (!data || typeof data !== 'object' || Array.isArray(data)) {
+            setCustomerStats(null);
+            return;
+          }
+          const stats = data as Record<string, unknown>;
+          setCustomerStats({
+            monthlyRevenue: toSafeNumber(stats.monthlyRevenue),
+            monthlyAdvances: toSafeNumber(stats.monthlyAdvances),
+            monthlyDeductions: toSafeNumber(stats.monthlyDeductions),
+            monthlyFeed: toSafeNumber(stats.monthlyFeed),
+            advanceBalance: toSafeNumber(stats.advanceBalance),
+            pendingPayments: toSafeNumber(stats.pendingPayments),
+          });
+        })
         .catch(() => setCustomerStats(null));
     } else {
       setCustomerStats(null);
@@ -80,14 +185,22 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
     else if (vendorId) url = `/api/advances?vendorId=${vendorId}`;
     fetch(url)
       .then(res => res.json())
-      .then(data => setAdvances(data));
+      .then(data => setAdvances(normalizeAdvances(data)))
+      .catch(error => {
+        console.error('[Advances] Failed to load transaction history:', error);
+        setAdvances([]);
+      });
   };
 
   const fetchCustomers = () => {
     const url = vendorId ? `/api/customers?vendorId=${vendorId}` : '/api/customers';
     fetch(url)
       .then(res => res.json())
-      .then(data => setCustomers(data));
+      .then(data => setCustomers(Array.isArray(data) ? data : []))
+      .catch(error => {
+        console.error('[Advances] Failed to load customers:', error);
+        setCustomers([]);
+      });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -118,12 +231,6 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
       };
 
       setAdvances(prev => [newAdvance, ...prev]);
-      
-      if (isAdmin) {
-        fetch('/api/stats').then(res => res.json()).then(d => setGlobalStats(d));
-      } else if (customerId) {
-        fetch(`/api/stats?customerId=${customerId}`).then(res => res.json()).then(d => setGlobalStats(d));
-      }
     }
 
     setIsModalOpen(false);
@@ -147,9 +254,6 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
       const data = await response.json();
       if (response.ok && data.success) {
         fetchAdvances();
-        if (isAdmin) {
-          fetch('/api/stats').then(res => res.json()).then(d => setGlobalStats(d));
-        }
       } else {
         setAdvances(previousAdvances);
         alert(data.message || 'Could not delete record.');
@@ -214,23 +318,45 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
           </p>
         </div>
 
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center w-full md:w-auto">
-          {/* Stats bar */}
-          {globalStats && (
-            <div className="grid grid-cols-4 sm:flex sm:items-center gap-1 sm:gap-0 bg-white p-2 rounded-2xl border border-slate-100 shadow-soft w-full sm:w-auto">
-              {[
-                { label: (isAdmin || isVendor) ? 'Gross' : 'Total', value: `₹${Math.round(globalStats.monthlyRevenue)}`, color: 'text-slate-900' },
-                { label: 'Repaid', value: `₹${Math.round((globalStats.monthlyDeductions || 0) + ((isAdmin || isVendor) ? globalStats.monthlyFeed : 0))}`, color: 'text-emerald-600' },
-                { label: 'Debt', value: `₹${Math.round(globalStats.advanceBalance !== undefined ? globalStats.advanceBalance : (globalStats.totalAdvanceBalance ?? 0))}`, color: 'text-orange-600' },
-                { label: 'Net', value: `₹${Math.round(globalStats.pendingPayments)}`, color: 'text-blue-700' },
-              ].map((s, i) => (
-                <div key={i} className={`flex-1 text-center px-2 sm:px-3 py-1 ${i < 3 ? 'sm:border-r sm:border-slate-100' : ''}`}>
-                  <p className="text-[9px] text-slate-400 uppercase font-black tracking-widest">{s.label}</p>
-                  <p className={`text-sm font-display font-bold ${s.color}`}>{s.value}</p>
-                </div>
-              ))}
-            </div>
-          )}
+        <div className="flex flex-col gap-3 w-full md:w-auto md:min-w-[min(100%,36rem)]">
+          <label className="flex flex-col gap-2 rounded-xl border border-slate-100 bg-white px-4 py-3 shadow-soft sm:flex-row sm:items-center sm:justify-between">
+            <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">{t('selectedMonth')}</span>
+            <span className="flex w-full min-w-0 flex-col gap-2 text-sm font-bold text-slate-800 sm:w-auto sm:flex-row sm:items-center">
+              <span className="flex min-w-0 items-center gap-2">
+                <Calendar size={16} className="shrink-0 text-blue-600" />
+                <span className="truncate">{selectedMonthLabel}</span>
+              </span>
+              <input
+                type="month"
+                value={selectedMonth}
+                max={currentMonth}
+                onChange={(event) => setSelectedMonth(event.target.value || currentMonth)}
+                aria-label="Select ledger month"
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2 py-2 text-xs font-bold text-slate-700 outline-none focus:border-blue-400 sm:w-auto sm:max-w-[9.5rem] sm:py-1"
+              />
+            </span>
+          </label>
+
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2 rounded-2xl border border-slate-100 bg-white p-2 shadow-soft">
+            {[
+              { label: t('openingBalance'), value: openingBalance, color: 'text-slate-900' },
+              { label: t('grossAdvances'), value: grossAdvances, color: 'text-blue-700', detail: t('grossAdvancesFormula') },
+              { label: t('repaidBillReduction'), value: repaidAmount, color: 'text-emerald-600' },
+              { label: t('newAdvances'), value: newAdvances, color: 'text-blue-700' },
+              { label: t('closingBalance'), value: closingBalance, color: 'text-orange-600', highlight: true },
+            ].map((stat) => (
+              <div
+                key={stat.label}
+                className={`min-w-0 rounded-xl px-2.5 py-3 text-center ${
+                  stat.highlight ? 'col-span-2 bg-orange-50/70 sm:col-span-1' : 'bg-slate-50/70'
+                }`}
+              >
+                <p className="break-words text-[8px] leading-tight sm:text-[10px] text-slate-400 uppercase font-black tracking-wide sm:tracking-wider">{stat.label}</p>
+                <p className={`break-words text-sm sm:text-base font-display font-bold ${stat.color}`}>{formatCurrency(stat.value)}</p>
+                {stat.detail && <p className="break-words text-[8px] leading-tight text-slate-400">{stat.detail}</p>}
+              </div>
+            ))}
+          </div>
           {(isAdmin || isVendor) && (
             <button
               onClick={() => setIsModalOpen(true)}
@@ -257,19 +383,19 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-50">
-              {advances.map((advance) => (
+              {monthlyLedger.map((advance) => (
                 <tr key={advance.id} className="group hover:bg-slate-50/50 transition-all">
                   <td className="px-4 md:px-8 py-3 md:py-6">
-                    <p className="text-xs md:text-sm font-bold text-slate-900">{new Date(advance.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</p>
-                    <p className="text-[9px] md:text-[10px] text-slate-400 font-medium">{new Date(advance.date).getFullYear()}</p>
+                    <p className="text-xs md:text-sm font-bold text-slate-900">{new Date(`${advance.date}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</p>
+                    <p className="text-[9px] md:text-[10px] text-slate-400 font-medium">{advance.date.slice(0, 4)}</p>
                   </td>
                   {(isAdmin || isVendor) && (
                     <td className="px-4 md:px-8 py-3 md:py-6">
                       <div className="flex items-center gap-2">
                         <div className="w-6 h-6 md:w-8 md:h-8 rounded-lg bg-slate-100 flex items-center justify-center text-slate-600 font-bold text-[10px] uppercase">
-                          {advance.customer_name?.charAt(0)}
+                          {(advance.customer_name || t('farmer')).charAt(0)}
                         </div>
-                        <span className="font-bold text-slate-700 text-xs md:text-sm tracking-tight truncate max-w-[80px] md:max-w-none">{advance.customer_name}</span>
+                        <span className="font-bold text-slate-700 text-xs md:text-sm tracking-tight truncate max-w-[80px] md:max-w-none">{advance.customer_name || t('farmer')}</span>
                       </div>
                     </td>
                   )}
@@ -283,7 +409,7 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
                   </td>
                   <td className={`px-4 md:px-8 py-3 md:py-6 font-display font-bold text-right text-base md:text-lg ${
                     advance.type === 'deduction' ? 'text-emerald-700' : 'text-blue-700'
-                  }`}>₹{advance.amount.toFixed(0)}</td>
+                  }`}>{formatCurrency(advance.amount)}</td>
                   {(isAdmin || isVendor) && (
                     <td className="px-4 md:px-8 py-3 md:py-6 text-right">
                       <button
@@ -301,7 +427,7 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
                   )}
                 </tr>
               ))}
-              {advances.length === 0 && (
+              {monthlyLedger.length === 0 && (
                 <tr>
                   <td colSpan={(isAdmin || isVendor) ? 5 : 3} className="p-14 md:p-20 text-center">
                     <div className="w-12 h-12 md:w-16 md:h-16 rounded-2xl md:rounded-[1.5rem] bg-slate-50 flex items-center justify-center text-slate-300 mx-auto mb-3 md:mb-4">
@@ -309,7 +435,7 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
                       <Wallet size={32} className="hidden md:block" />
                     </div>
                     <p className="text-sm font-bold text-slate-400">{t('zeroLedger')}</p>
-                    <p className="text-xs text-slate-300">{t('noTransactionsRecorded')}</p>
+                    <p className="text-xs text-slate-300">{t('noTransactionsRecorded')} · {selectedMonthLabel}</p>
                   </td>
                 </tr>
               )}
@@ -320,16 +446,16 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
 
       {/* Mobile card list */}
       <div className="sm:hidden space-y-2">
-        {advances.length === 0 && (
+        {monthlyLedger.length === 0 && (
             <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center">
             <div className="w-12 h-12 rounded-xl bg-slate-50 flex items-center justify-center text-slate-200 mx-auto mb-3">
               <Wallet size={24} />
             </div>
             <p className="text-sm font-bold text-slate-400">{t('noTransactions')}</p>
-            <p className="text-xs text-slate-300 mt-1">{t('noTransactionsRecorded')}</p>
+            <p className="text-xs text-slate-300 mt-1">{t('noTransactionsRecorded')} · {selectedMonthLabel}</p>
           </div>
         )}
-        {advances.map((advance) => (
+        {monthlyLedger.map((advance) => (
           <motion.div
             key={advance.id}
             initial={{ opacity: 0, y: 6 }}
@@ -352,15 +478,15 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500 mt-0.5">
-                    {new Date(advance.date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
+                    {new Date(`${advance.date}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}
                   </p>
-                  {(isAdmin || isVendor) && <p className="text-[11px] text-slate-400 font-medium">{advance.customer_name}</p>}
+                  {(isAdmin || isVendor) && <p className="text-[11px] text-slate-400 font-medium">{advance.customer_name || t('farmer')}</p>}
                 </div>
               </div>
               <div className="flex items-center gap-2 flex-shrink-0">
                 <p className={`text-base font-display font-black ${
                   advance.type === 'deduction' ? 'text-emerald-700' : 'text-blue-700'
-                }`}>₹{advance.amount.toFixed(0)}</p>
+                }`}>{formatCurrency(advance.amount)}</p>
                 {(isAdmin || isVendor) && (
                   <button
                     disabled={deletingId === advance.id}
@@ -378,12 +504,12 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
 
       {/* Payout Credits & Payments Received */}
       <div className="bg-white rounded-2xl md:rounded-[2rem] shadow-soft border border-slate-100 overflow-hidden mt-6">
-        <div className="px-5 py-4 bg-emerald-50/40 border-b border-emerald-100 flex items-center justify-between">
+        <div className="px-4 py-4 sm:px-5 bg-emerald-50/40 border-b border-emerald-100 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex items-center gap-2">
             <Wallet size={18} className="text-emerald-600" />
-            <h3 className="font-bold text-slate-800 text-sm md:text-base">{t('creditsReceived')} / {t('creditHistory')}</h3>
+            <h3 className="min-w-0 break-words font-bold text-slate-800 text-sm md:text-base">{t('creditsReceived')} / {t('creditHistory')}</h3>
           </div>
-          <span className="text-xs font-black text-emerald-700">
+          <span className="text-xs font-black text-emerald-700 sm:text-right">
             {t('paymentsReceived')}: ₹{customerCredits.reduce((s, c) => s + (c.amount || 0), 0).toFixed(0)}
           </span>
         </div>

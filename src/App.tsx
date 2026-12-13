@@ -28,6 +28,7 @@ import {
   BellRing,
   ArrowLeft,
   Loader2,
+  ShieldAlert,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import Dashboard from './components/Dashboard';
@@ -142,6 +143,7 @@ export default function App() {
     customerPhone?: string;
     customerAddress?: string;
     customerGender?: 'male' | 'female';
+    customerStatus?: 'active' | 'deactivated';
     vendorId?: string;
     vendorName?: string;
     vendorPhone?: string;
@@ -204,6 +206,35 @@ export default function App() {
     customerId: authData.customerId,
     vendorId: authData.vendorId,
   });
+
+  useEffect(() => {
+    if (authData.role !== 'customer' || !authData.token) return;
+    let active = true;
+    const refreshCustomerStatus = async () => {
+      try {
+        const profile = await apiFetch<any>(
+          '/api/auth/me',
+          { headers: { Authorization: `Bearer ${authData.token}` } },
+          { retries: 0 }
+        );
+        if (active && profile?.success) {
+          setAuthData((current) => ({
+            ...current,
+            customerStatus: profile.customerStatus === 'deactivated' ? 'deactivated' : 'active',
+          }));
+        }
+      } catch (error) {
+        console.warn('[Auth] Unable to refresh customer profile status:', error);
+      }
+    };
+    window.addEventListener('focus', refreshCustomerStatus);
+    const intervalId = window.setInterval(refreshCustomerStatus, 60_000);
+    return () => {
+      active = false;
+      window.removeEventListener('focus', refreshCustomerStatus);
+      window.clearInterval(intervalId);
+    };
+  }, [authData.role, authData.token]);
 
   const handleEnterMilk = (shift?: 'AM' | 'PM', targetCustomerId?: string, targetDate?: string) => {
     setEntryPrefill({
@@ -318,9 +349,7 @@ export default function App() {
     didRun = true;
 
     const stored = loadStoredAuth();
-    const token = stored?.role === 'vendor'
-      ? stored.announcementSessionToken
-      : stored?.token;
+    const token = stored?.token;
 
     console.log('[Auth] Starting session verification. HasToken=', !!token);
 
@@ -330,30 +359,6 @@ export default function App() {
       setIsVerifying(false);
       setErrorMsg('');
       console.log('[Auth] No token found. Showing login.');
-      return;
-    }
-
-    if ((stored?.role === 'vendor' || stored?.role === 'customer' || stored?.role === 'worker') && !stored.announcementSessionToken) {
-      redirectToLogin('announcement session refresh required');
-      return;
-    }
-
-    // Vendor login already persisted the complete vendor profile. Do not block
-    // startup on the secondary session endpoint, which may be unavailable while
-    // the production backend is waking up.
-    if (stored?.role === 'vendor') {
-      apiFetch('/api/announcements/session', {
-        headers: { Authorization: `Bearer ${stored.announcementSessionToken}` },
-      }, { retries: 0 }).then(() => {
-        console.log('[Auth] Restoring stored vendor session.');
-        setIsVerifying(false);
-      }).catch((error) => {
-        if (String((error as any)?.message || error).includes('HTTP 401')) {
-          redirectToLogin('announcement session expired');
-        } else {
-          keepStoredSession('announcement session verification unavailable');
-        }
-      });
       return;
     }
 
@@ -376,11 +381,6 @@ export default function App() {
           );
 
           if (data?.success) {
-            if (stored?.role === 'customer' || stored?.role === 'worker') {
-              await apiFetch('/api/announcements/session', {
-                headers: { Authorization: `Bearer ${stored.announcementSessionToken}` },
-              }, { retries: 0 });
-            }
             if (loginGeneration.current !== verificationGeneration) return 'unavailable';
             console.log('[Auth] Token valid.');
             setAuthData({
@@ -394,6 +394,7 @@ export default function App() {
               customerPhone: data.customerPhone,
               customerAddress: data.customerAddress,
               customerGender: data.customerGender,
+              customerStatus: data.customerStatus,
               vendorId: data.vendorId?.toString(),
               vendorName: data.vendorName,
               vendorPhone: data.vendorPhone,
@@ -490,6 +491,7 @@ export default function App() {
     workerName?: string,
     workerPhone?: string,
     announcementSessionToken?: string,
+    customerStatus?: 'active' | 'deactivated',
   ) => {
     loginGeneration.current += 1;
     const normalizedRole = role.toLowerCase();
@@ -504,6 +506,7 @@ export default function App() {
       customerPhone,
       customerAddress,
       customerGender,
+      customerStatus,
       vendorId,
       vendorName,
       vendorPhone,
@@ -582,6 +585,7 @@ export default function App() {
           customerPhone: me.customerPhone,
           customerAddress: me.customerAddress,
           customerGender: me.customerGender,
+          customerStatus: me.customerStatus,
           vendorId: me.vendorId?.toString(),
           vendorName: me.vendorName,
           vendorPhone: me.vendorPhone,
@@ -931,7 +935,19 @@ export default function App() {
                 damping: 20 
               }}
             >
-              {activeView === 'dashboard' && <Dashboard customerId={authData.customerId} vendorId={authData.vendorId} workerId={authData.workerId} onNavigate={navigateToView} missingData={missingData} onEnterMilk={handleEnterMilk} />}
+              {activeView === 'dashboard' && (
+                authData.role === 'customer' && authData.customerStatus === 'deactivated' ? (
+                  <div className="mx-auto max-w-xl rounded-2xl border border-rose-200 bg-rose-50 p-6 text-center shadow-soft sm:p-10">
+                    <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-full bg-rose-100 text-rose-600">
+                      <ShieldAlert size={28} />
+                    </div>
+                    <h2 className="text-xl font-black text-rose-800">{t('profileDeactivated')}</h2>
+                    <p className="mt-2 text-sm leading-relaxed text-rose-700">{t('profileDeactivatedHelp')}</p>
+                  </div>
+                ) : (
+                  <Dashboard customerId={authData.customerId} vendorId={authData.vendorId} workerId={authData.workerId} onNavigate={navigateToView} missingData={missingData} onEnterMilk={handleEnterMilk} />
+                )
+              )}
               {activeView === 'manual' && <>{backToSettingsButton}<UserManual userRole={authData.role ?? undefined} /></>}
               {activeView === 'vendors' && authData.role === 'admin' && (
                 <VendorManagement onNavigateToRequests={() => navigateToView('vendor-requests')} />
@@ -971,7 +987,7 @@ export default function App() {
                 </div>
               )}
               {activeView === 'my-reports' && authData.role === 'worker' && <WorkerReport workerId={authData.workerId} vendorId={authData.vendorId} workerName={authData.workerName} />}
-              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} />}
+              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} isAdmin={authData.role === 'admin'} />}
               {activeView === 'entries' && authData.role !== 'admin' && <MilkEntries customerId={authData.customerId} vendorId={authData.vendorId} workerId={authData.workerId} workerName={authData.workerName} isAdmin={false} isVendor={authData.role === 'vendor' || authData.role === 'worker'} isWorker={authData.role === 'worker'} defaultRate={authData.defaultRate} initialShift={entryPrefill.shift} initialCustomerId={entryPrefill.customerId} initialDate={entryPrefill.date} autoOpenModal={entryPrefill.autoOpen} onAutoOpenHandled={handleEntryPrefillHandled} />}
               {activeView === 'billing' && (
                 <Billing 

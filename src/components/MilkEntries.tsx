@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Plus, Trash2, Calendar, User, Droplets, Search, Filter, ArrowUpDown } from 'lucide-react';
+import { Plus, Trash2, Calendar, User, Droplets, Search, Filter, ArrowUpDown, ShieldAlert } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { MilkEntry, Customer } from '../types';
 import { useTranslation } from '../i18n';
@@ -97,6 +97,7 @@ export default function MilkEntries({
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [workers, setWorkers] = useState<any[]>([]);
   const [pendingCount, setPendingCount] = useState(0);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const [isLoadingEntries, setIsLoadingEntries] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -211,6 +212,7 @@ export default function MilkEntries({
 
     const remainingEntries: PendingMilkEntry[] = [];
     let didSyncEntries = false;
+    let deactivatedEntryMessage: string | null = null;
     for (const pendingEntry of pendingEntries) {
       try {
         const response = await fetch('/api/entries', {
@@ -223,6 +225,13 @@ export default function MilkEntries({
         });
         const data = await response.json().catch(() => null);
         const duplicateEntry = response.status === 400 && String(data?.message || '').toLowerCase().includes('already exists');
+        const deactivatedCustomer = response.status === 403 &&
+          String(data?.message || '').includes('This customer profile is deactivated');
+        if (deactivatedCustomer) {
+          deactivatedEntryMessage = String(data.message);
+          console.warn('[MilkEntries] Discarded queued entry for a deactivated customer.');
+          continue;
+        }
         if (!response.ok && !duplicateEntry) {
           remainingEntries.push(pendingEntry);
         } else {
@@ -235,6 +244,8 @@ export default function MilkEntries({
 
     savePendingEntries(remainingEntries);
     setPendingCount(remainingEntries.length);
+    if (deactivatedEntryMessage) setSyncError(deactivatedEntryMessage);
+    else if (remainingEntries.length === 0) setSyncError(null);
     fetchEntries();
     if (didSyncEntries) triggerMissingEntriesRefresh();
   };
@@ -308,6 +319,10 @@ export default function MilkEntries({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    if (isSelectedCustomerDeactivated) {
+      setError('Milk entry is not allowed. This customer profile is deactivated.');
+      return;
+    }
     setIsSubmitting(true);
     const customer = customers.find(c => c.id.toString() === formData.customer_id);
     const customerName = customer ? customer.name : '';
@@ -509,8 +524,14 @@ export default function MilkEntries({
 
   const monthLabel = `${monthNames[selectedMonthIndex]} ${selectedYear}`;
   const canCreateEntry = isAdmin || isVendor || Boolean(customerId);
+  const selectedEntryCustomer = customers.find((customer) => String(customer.id) === formData.customer_id);
+  const isSelectedCustomerDeactivated = selectedEntryCustomer?.status === 'deactivated';
 
   const handleOpenNewEntry = () => {
+    if (customerId && selectedEntryCustomer?.status === 'deactivated') {
+      setError('Milk entry is not allowed. This customer profile is deactivated.');
+      return;
+    }
     setFormData(prev => ({
       ...prev,
       customer_id: customerId ? customerId.toString() : prev.customer_id,
@@ -579,6 +600,12 @@ export default function MilkEntries({
           <div className="flex items-center gap-2 rounded-xl border border-amber-100 bg-amber-50 px-3 py-2 text-xs font-bold text-amber-700">
             <span className="h-2 w-2 rounded-full bg-amber-500 animate-pulse" />
             {pendingCount} milk {pendingCount === 1 ? 'entry is' : 'entries are'} saved on this device and will sync when you are online.
+          </div>
+        )}
+        {syncError && (
+          <div role="alert" className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">
+            <ShieldAlert size={15} className="mt-0.5 shrink-0" />
+            <span>{syncError}</span>
           </div>
         )}
 
@@ -886,6 +913,15 @@ export default function MilkEntries({
                   {error}
                 </motion.div>
               )}
+              {isSelectedCustomerDeactivated && (
+                <div role="alert" className="flex items-start gap-3 rounded-xl border border-rose-200 bg-rose-50 p-3 text-rose-800">
+                  <ShieldAlert size={18} className="mt-0.5 shrink-0 text-rose-600" />
+                  <div>
+                    <p className="text-sm font-black text-rose-700">{selectedEntryCustomer?.name} – {t('deactivatedStatus')}</p>
+                      <p className="mt-0.5 text-xs font-bold">{t('milkEntryNotAllowed')}</p>
+                  </div>
+                </div>
+              )}
               
               <div className="space-y-4">
                 {(isAdmin || isVendor) && (
@@ -903,7 +939,9 @@ export default function MilkEntries({
                       >
                         <option value="">{t('farmerLookup') || 'Farmer lookup...'}</option>
                         {customers.map(c => (
-                          <option key={c.id} value={c.id}>{c.name}</option>
+                          <option key={c.id} value={c.id}>
+                            {c.status === 'deactivated' ? `🔴 ${c.name} – ${t('deactivatedStatus')}` : c.name}
+                          </option>
                         ))}
                       </select>
                     </div>
@@ -957,7 +995,8 @@ export default function MilkEntries({
                         placeholder="0.0"
                         value={formData.liters}
                         onChange={(e) => setFormData({ ...formData, liters: e.target.value })}
-                        className="input-base pl-8"
+                        disabled={isSelectedCustomerDeactivated}
+                        className="input-base pl-8 disabled:cursor-not-allowed disabled:bg-rose-50 disabled:text-rose-500"
                       />
                     </div>
                   </div>
@@ -986,18 +1025,20 @@ export default function MilkEntries({
                     <button
                       type="button"
                       onClick={() => setFormData({ ...formData, shift: 'AM' })}
+                      disabled={isSelectedCustomerDeactivated}
                       className={`flex-1 py-2.5 px-3 rounded-lg text-xs font-black uppercase tracking-widest transition-all touch-btn ${
                         formData.shift === 'AM' ? 'bg-white text-emerald-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'
-                      }`}
+                      } disabled:cursor-not-allowed disabled:opacity-40`}
                     >
                       🌅 {t('morning')}
                     </button>
                     <button
                       type="button"
                       onClick={() => setFormData({ ...formData, shift: 'PM' })}
+                      disabled={isSelectedCustomerDeactivated}
                       className={`flex-1 py-2.5 px-3 rounded-lg text-xs font-black uppercase tracking-widest transition-all touch-btn ${
                         formData.shift === 'PM' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-400 hover:text-slate-600'
-                      }`}
+                      } disabled:cursor-not-allowed disabled:opacity-40`}
                     >
                       🌙 {t('evening')}
                     </button>
@@ -1037,7 +1078,8 @@ export default function MilkEntries({
                 </button>
                 <button
                   type="submit"
-                  className="flex-[2] bg-slate-900 text-white py-4 rounded-xl font-black uppercase tracking-[0.2em] text-xs hover:bg-slate-800 transition-all shadow-xl active:scale-95 touch-btn"
+                  disabled={isSubmitting || isSelectedCustomerDeactivated}
+                  className="flex-[2] bg-slate-900 text-white py-4 rounded-xl font-black uppercase tracking-[0.2em] text-xs hover:bg-slate-800 transition-all shadow-xl active:scale-95 touch-btn disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500 disabled:shadow-none"
                 >
                   {t('recordEntry')}
                 </button>
