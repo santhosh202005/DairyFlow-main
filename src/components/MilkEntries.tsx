@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { MilkEntry, Customer } from '../types';
 import { useTranslation } from '../i18n';
 import { triggerMissingEntriesRefresh } from './MissingEntriesAlert';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface MilkEntriesProps {
   customerId?: string;
@@ -92,6 +93,7 @@ export default function MilkEntries({
   onAutoOpenHandled,
 }: MilkEntriesProps) {
   const { t } = useTranslation();
+  const { showAlert, dialog } = useAppDialog();
 
   const [entries, setEntries] = useState<DisplayMilkEntry[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -416,12 +418,18 @@ export default function MilkEntries({
         triggerMissingEntriesRefresh();
       } else {
         setEntries(previousEntries);
-        const data = await response.json();
-        alert(data.message || 'Failed to delete entry');
+        const data = await response.json().catch(() => ({}));
+        showAlert({
+          title: 'Unable to delete entry',
+          message: data.message || 'Failed to delete entry',
+        });
       }
     } catch (err) {
       setEntries(previousEntries);
-      alert('Error connecting to server');
+      showAlert({
+        title: t('serverConnectionError'),
+        message: 'Error connecting to server',
+      });
     } finally {
       setDeletingId(null);
     }
@@ -1088,6 +1096,7 @@ export default function MilkEntries({
           </motion.div>
         </div>
       )}
+      {dialog}
     </div>
   );
 }

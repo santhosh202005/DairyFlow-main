@@ -3,6 +3,7 @@ import { Plus, Trash2, Wallet, User, Calendar, IndianRupee, QrCode, CreditCard, 
 import { motion, AnimatePresence } from 'motion/react';
 import { Advance, Customer } from '../types';
 import { useTranslation } from '../i18n';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 const getLocalDateString = (date = new Date()) => {
   const year = date.getFullYear();
@@ -83,6 +84,7 @@ interface AdvancesProps {
 
 export default function Advances({ customerId, vendorId, isAdmin = true, isVendor = false }: AdvancesProps) {
   const { t, lang } = useTranslation();
+  const { showAlert, dialog } = useAppDialog();
   const [advances, setAdvances] = useState<Advance[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -256,11 +258,17 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
         fetchAdvances();
       } else {
         setAdvances(previousAdvances);
-        alert(data.message || 'Could not delete record.');
+        showAlert({
+          title: t('deleteRecord'),
+          message: data.message || 'Could not delete record.',
+        });
       }
     } catch (err) {
       setAdvances(previousAdvances);
-      alert('Error connecting to server.');
+      showAlert({
+        title: t('serverConnectionError'),
+        message: 'Error connecting to server.',
+      });
     } finally {
       setDeletingId(null);
     }
@@ -731,6 +739,7 @@ export default function Advances({ customerId, vendorId, isAdmin = true, isVendo
           </motion.div>
         </div>
       )}
+      {dialog}
     </div>
   );
 }

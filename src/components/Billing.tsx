@@ -1,4 +1,5 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, type FormEvent } from 'react';
+import { createPortal } from 'react-dom';
 import { 
   FileText, 
   Download, 
@@ -22,11 +23,12 @@ import {
   CheckCircle,
   AlertTriangle,
   Receipt,
+  History,
   X as XIcon
 } from 'lucide-react';
 
 import * as XLSX from 'xlsx';
-import { BillingRecord, BillingCycle } from '../types';
+import { BillAdjustmentHistoryRecord, BillingRecord, BillingCycle } from '../types';
 import { motion } from 'motion/react';
 import SearchBar from './SearchBar';
 import { useDebouncedValue } from '../hooks/useDebouncedValue';
@@ -35,6 +37,7 @@ import SendMoneyModal from './SendMoneyModal';
 import BillingPdfModal, { DocType } from './BillingPdfModal';
 import ReceiptHistoryModal from './ReceiptHistoryModal';
 import { groupMilkEntriesByDate } from '../utils/milkEntryGrouping';
+import { calculateAdjustedBillAmount } from '../utils/billingAdjustments';
 
 interface BillingProps {
   customerId?: string;
@@ -57,6 +60,11 @@ const normalizeBillingRecords = (data: unknown): BillingRecord[] => {
     'remaining_feed_balance',
     'final_payable',
     'advance_balance',
+    'original_bill_amount',
+    'other_charges',
+    'discount_adjustment',
+    'amount_paid',
+    'outstanding_balance',
   ] as const;
 
   return data.flatMap((value: unknown, index: number) => {
@@ -82,8 +90,20 @@ const normalizeBillingRecords = (data: unknown): BillingRecord[] => {
     > = {} as Record<(typeof numericFields)[number], number>;
     for (const field of numericFields) {
       const rawAmount = record[field];
+      const legacyDefault =
+        rawAmount === undefined || rawAmount === null
+          ? field === 'original_bill_amount'
+            ? Math.max(0, amounts.total_amount - amounts.total_deduction - amounts.cattle_feed_reduction)
+            : field === 'other_charges' || field === 'discount_adjustment' || field === 'amount_paid'
+              ? 0
+              : field === 'outstanding_balance'
+                ? Math.max(0, amounts.final_payable - amounts.amount_paid)
+                : undefined
+          : undefined;
       const amount =
-        typeof rawAmount === 'number'
+        legacyDefault !== undefined
+          ? legacyDefault
+          : typeof rawAmount === 'number'
           ? rawAmount
           : typeof rawAmount === 'string' && rawAmount.trim()
             ? Number(rawAmount)
@@ -119,6 +139,176 @@ const getAuthHeaders = (): Record<string, string> => {
   return token ? { Authorization: `Bearer ${token}` } : {};
 };
 
+interface BillingAdjustmentTarget {
+  customerId: string;
+  customerName: string;
+  month: string;
+  cycle: BillingCycle;
+  startDate: string;
+  endDate: string;
+  originalAmount: number;
+  otherCharges: number;
+  discountAdjustment: number;
+}
+
+function BillAdjustmentModal({
+  target,
+  onClose,
+  onUpdated,
+}: {
+  target: BillingAdjustmentTarget | null;
+  onClose: () => void;
+  onUpdated: () => void;
+}) {
+  const { t } = useTranslation();
+  const [otherCharges, setOtherCharges] = useState('');
+  const [discountAdjustment, setDiscountAdjustment] = useState('');
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState('');
+  const submissionInProgress = useRef(false);
+
+  useEffect(() => {
+    setOtherCharges(target ? String(target.otherCharges) : '');
+    setDiscountAdjustment(target ? String(target.discountAdjustment) : '');
+    setError('');
+  }, [target]);
+
+  if (!target) return null;
+
+  const parsedOtherCharges = otherCharges === '' ? 0 : Number(otherCharges);
+  const parsedDiscount = discountAdjustment === '' ? 0 : Number(discountAdjustment);
+  const isValidAmount = (value: number) => Number.isFinite(value) && value >= 0;
+  const canSubmit = isValidAmount(parsedOtherCharges) && isValidAmount(parsedDiscount) && !isSaving;
+  const finalBillAmount = canSubmit
+    ? calculateAdjustedBillAmount(target.originalAmount, parsedOtherCharges, parsedDiscount)
+    : target.originalAmount;
+
+  const submitAdjustment = async (event: FormEvent) => {
+    event.preventDefault();
+    if (submissionInProgress.current) return;
+    if (!isValidAmount(parsedOtherCharges) || !isValidAmount(parsedDiscount)) {
+      setError(t('adjustmentAmountsInvalid'));
+      return;
+    }
+
+    submissionInProgress.current = true;
+    setIsSaving(true);
+    setError('');
+    try {
+      const params = new URLSearchParams({ cycle: target.cycle });
+      if (target.cycle === 'custom') {
+        params.set('startDate', target.startDate);
+        params.set('endDate', target.endDate);
+      }
+      const response = await fetch(
+        `/api/billing/${encodeURIComponent(target.month)}/${encodeURIComponent(target.customerId)}/adjustments?${params.toString()}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json', ...getAuthHeaders() },
+          body: JSON.stringify({
+            other_charges: parsedOtherCharges,
+            discount_adjustment: parsedDiscount,
+          }),
+        },
+      );
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok || payload?.success !== true) {
+        throw new Error(payload?.message || t('billUpdateFailed'));
+      }
+      onUpdated();
+      onClose();
+    } catch (submitError) {
+      setError(submitError instanceof Error ? submitError.message : t('billUpdateFailed'));
+    } finally {
+      submissionInProgress.current = false;
+      setIsSaving(false);
+    }
+  };
+
+  return createPortal(
+    <div
+      className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950/50 p-3 backdrop-blur-sm sm:p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !isSaving) onClose();
+      }}
+    >
+      <motion.form
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="bill-adjustment-title"
+        initial={{ opacity: 0, scale: 0.96, y: 8 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        onSubmit={submitAdjustment}
+        className="flex max-h-[calc(100dvh-1.5rem)] w-full max-w-md flex-col overflow-y-auto rounded-3xl border border-slate-100 bg-white p-5 shadow-2xl sm:max-h-[calc(100dvh-2rem)] sm:p-7"
+      >
+        <div className="mb-5 flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-black uppercase tracking-[0.18em] text-emerald-600">{t('billingPeriod')}</p>
+            <h2 id="bill-adjustment-title" className="mt-1 text-xl font-black text-slate-900">{t('adjustBill')}</h2>
+            <p className="mt-1 break-words text-xs font-semibold text-slate-500">
+              {target.customerName} · #{target.customerId} · {target.startDate} – {target.endDate}
+            </p>
+          </div>
+          <button type="button" onClick={onClose} disabled={isSaving} aria-label={t('cancel')}
+            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 disabled:opacity-50">
+            <XIcon size={17} />
+          </button>
+        </div>
+
+        <div className="mb-4 rounded-2xl border border-slate-100 bg-slate-50 p-4">
+          <p className="text-[10px] font-black uppercase tracking-wider text-slate-400">{t('originalBillAmount')}</p>
+          <p className="mt-1 text-xl font-black text-slate-800">₹{target.originalAmount.toFixed(2)}</p>
+        </div>
+
+        <label className="mb-4 block">
+          <span className="mb-1.5 block text-xs font-black text-slate-700">{t('otherCharges')}</span>
+          <span className="flex items-center rounded-xl border border-slate-200 bg-white px-3 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-100">
+            <span className="text-sm font-bold text-slate-400">₹</span>
+            <input
+              type="number" min="0" step="0.01" inputMode="decimal"
+              value={otherCharges}
+              onChange={(event) => setOtherCharges(event.target.value)}
+              className="min-w-0 flex-1 bg-transparent px-2 py-3 text-sm font-bold text-slate-800 outline-none"
+            />
+          </span>
+        </label>
+
+        <label className="mb-4 block">
+          <span className="mb-1.5 block text-xs font-black text-slate-700">{t('discountAdjustment')}</span>
+          <span className="flex items-center rounded-xl border border-slate-200 bg-white px-3 focus-within:border-emerald-500 focus-within:ring-2 focus-within:ring-emerald-100">
+            <span className="text-sm font-bold text-slate-400">₹</span>
+            <input
+              type="number" min="0" step="0.01" inputMode="decimal"
+              value={discountAdjustment}
+              onChange={(event) => setDiscountAdjustment(event.target.value)}
+              className="min-w-0 flex-1 bg-transparent px-2 py-3 text-sm font-bold text-slate-800 outline-none"
+            />
+          </span>
+        </label>
+
+        <div className="mb-4 flex items-center justify-between gap-3 rounded-2xl bg-emerald-50 p-4">
+          <span className="text-xs font-black text-emerald-800">{t('finalBillAmount')}</span>
+          <span className="text-lg font-black text-emerald-700">₹{finalBillAmount.toFixed(2)}</span>
+        </div>
+
+        {error && <p role="alert" className="mb-4 rounded-xl border border-rose-100 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-700">{error}</p>}
+
+        <div className="mt-auto flex flex-col-reverse gap-2 sm:flex-row">
+          <button type="button" onClick={onClose} disabled={isSaving}
+            className="flex-1 rounded-xl border border-slate-200 px-4 py-3 text-sm font-bold text-slate-600 hover:bg-slate-50 disabled:opacity-50">
+            {t('cancel')}
+          </button>
+          <button type="submit" disabled={!canSubmit}
+            className="flex-1 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50">
+            {isSaving ? t('updating') : t('updateBill')}
+          </button>
+        </div>
+      </motion.form>
+    </div>,
+    document.body,
+  );
+}
+
 export default function Billing({ customerId, isWorker = false, workerId, isCustomer = false }: BillingProps) {
   const { t, lang } = useTranslation();
   const [billingData, setBillingData] = useState<BillingRecord[]>([]);
@@ -137,6 +327,14 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     currentMonthCashAdvances?: number;
     currentMonthAdvanceAdjustments?: number;
     advanceBalance?: number;
+    original_bill_amount?: number;
+    other_charges?: number;
+    discount_adjustment?: number;
+    final_payable?: number;
+    amount_paid?: number;
+    outstanding_balance?: number;
+    adjustment_updated_at?: string | null;
+    adjustment_updated_by?: string | null;
   } | null>(null);
   const [detailError, setDetailError] = useState<string | null>(null);
   
@@ -177,6 +375,11 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
   const [showRateConfirm, setShowRateConfirm] = useState(false);
   const [isUpdatingRate, setIsUpdatingRate] = useState(false);
   const [rateUpdateMsg, setRateUpdateMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [adjustmentTarget, setAdjustmentTarget] = useState<BillingAdjustmentTarget | null>(null);
+  const [adjustmentNotice, setAdjustmentNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [adjustmentHistory, setAdjustmentHistory] = useState<BillAdjustmentHistoryRecord[]>([]);
+  const [showAdjustmentHistory, setShowAdjustmentHistory] = useState(false);
+  const [isLoadingAdjustmentHistory, setIsLoadingAdjustmentHistory] = useState(false);
 
 
   const getCycleDates = (monthStr: string, cycle: BillingCycle, customStart?: string, customEnd?: string) => {
@@ -235,6 +438,8 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
   }, [customerId]);
 
   useEffect(() => {
+    setAdjustmentHistory([]);
+    setShowAdjustmentHistory(false);
     if (viewingDetails) {
       setDetailedData(null);
       setDetailError(null);
@@ -281,6 +486,90 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
         setDetailError(String(error.message || error));
         setDetailedData(null);
       });
+  };
+
+  const openAdjustmentForRecord = (record: BillingRecord) => {
+    if (isWorker || isCustomer) return;
+    const cycle = selectedCycle === 'custom' && (!customStartDate || !customEndDate)
+      ? 'full'
+      : selectedCycle;
+    setAdjustmentNotice(null);
+    setAdjustmentTarget({
+      customerId: record.customer_id,
+      customerName: record.name || t('farmer'),
+      month: selectedMonth,
+      cycle,
+      startDate: currentCycleInfo.startDate,
+      endDate: currentCycleInfo.endDate,
+      originalAmount: record.original_bill_amount,
+      otherCharges: record.other_charges,
+      discountAdjustment: record.discount_adjustment,
+    });
+  };
+
+  const openAdjustmentForDetails = () => {
+    const customer = detailedData?.customer;
+    if (!customer || !viewingDetails || isWorker || isCustomer) return;
+    const cycle = selectedCycle === 'custom' && (!customStartDate || !customEndDate)
+      ? 'full'
+      : selectedCycle;
+    setAdjustmentNotice(null);
+    setAdjustmentTarget({
+      customerId: String(customer.id || viewingDetails),
+      customerName: String(customer.name || t('farmer')),
+      month: selectedMonth,
+      cycle,
+      startDate: currentCycleInfo.startDate,
+      endDate: currentCycleInfo.endDate,
+      originalAmount: Number(detailedData.original_bill_amount || 0),
+      otherCharges: Number(detailedData.other_charges || 0),
+      discountAdjustment: Number(detailedData.discount_adjustment || 0),
+    });
+  };
+
+  const loadAdjustmentHistory = async () => {
+    if (!viewingDetails || isWorker || isCustomer) return;
+    const cycle = selectedCycle === 'custom' && (!customStartDate || !customEndDate)
+      ? 'full'
+      : selectedCycle;
+    const params = new URLSearchParams({ cycle });
+    if (cycle === 'custom') {
+      params.set('startDate', currentCycleInfo.startDate);
+      params.set('endDate', currentCycleInfo.endDate);
+    }
+
+    setIsLoadingAdjustmentHistory(true);
+    setAdjustmentNotice(null);
+    try {
+      const response = await fetch(
+        `/api/billing/${encodeURIComponent(selectedMonth)}/${encodeURIComponent(viewingDetails)}/adjustments?${params.toString()}`,
+        { headers: getAuthHeaders() },
+      );
+      const payload = await response.json().catch(() => []);
+      if (!response.ok) {
+        throw new Error(payload?.message || t('adjustmentHistoryLoadFailed'));
+      }
+      if (!Array.isArray(payload)) {
+        throw new Error(t('adjustmentHistoryLoadFailed'));
+      }
+      setAdjustmentHistory(payload);
+      setShowAdjustmentHistory(true);
+    } catch (error) {
+      setAdjustmentNotice({
+        type: 'error',
+        text: error instanceof Error ? error.message : t('adjustmentHistoryLoadFailed'),
+      });
+    } finally {
+      setIsLoadingAdjustmentHistory(false);
+    }
+  };
+
+  const handleAdjustmentUpdated = () => {
+    setAdjustmentNotice({ type: 'success', text: t('billUpdated') });
+    setAdjustmentHistory([]);
+    setShowAdjustmentHistory(false);
+    if (viewingDetails) fetchDetailedBilling(viewingDetails);
+    else fetchBilling();
   };
 
   // ─── Bulk Rate Update (vendor-only) ──────────────────────────────────────
@@ -347,12 +636,17 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
       'UPI ID': b.upi_id || '',
       'Total Milk (Liters)': Number(b.total_liters.toFixed(1)),
       'Gross Milk Amount (₹)': Number(b.total_amount.toFixed(0)),
+      'Original Bill Amount (₹)': Number(b.original_bill_amount.toFixed(2)),
+      'Other Charges (₹)': Number(b.other_charges.toFixed(2)),
+      'Discount / Adjustment (₹)': Number(b.discount_adjustment.toFixed(2)),
       'Advances Repaid (₹)': Number(b.total_deduction.toFixed(0)),
       'Total Feed Cost (₹)': Number(b.total_feed.toFixed(0)),
       'Feed Subsidy/Reduction (₹)': Number(b.cattle_feed_reduction.toFixed(0)),
       'Net Feed (₹)': Number(b.net_cattle_feed.toFixed(0)),
       'All-Time Advance Debt (₹)': Number(b.advance_balance.toFixed(0)),
-      'Final Net Payable (₹)': Number(b.final_payable.toFixed(0)),
+      'Final Bill Amount (₹)': Number(b.final_payable.toFixed(2)),
+      'Amount Paid (₹)': Number(b.amount_paid.toFixed(2)),
+      'Outstanding Balance (₹)': Number(b.outstanding_balance.toFixed(2)),
     }));
 
     const worksheet = XLSX.utils.json_to_sheet(exportRows);
@@ -538,10 +832,38 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
     const netCattleFeed = Math.max(0, totalFeedAmount - cattleFeedReduction);
     const remainingBalance = netCattleFeed;
     
-    const finalPayable = Math.max(0, totalMilkAmount - totalBillDeductions - cattleFeedReduction);
+    const originalBillAmount = Number(
+      detailedData.original_bill_amount ??
+      Math.max(0, totalMilkAmount - totalBillDeductions - cattleFeedReduction),
+    );
+    const otherCharges = Number(detailedData.other_charges || 0);
+    const discountAdjustment = Number(detailedData.discount_adjustment || 0);
+    const finalPayable = Number(
+      detailedData.final_payable ??
+      calculateAdjustedBillAmount(originalBillAmount, otherCharges, discountAdjustment),
+    );
+    const amountPaid = Number(
+      detailedData.amount_paid ??
+      (detailedData.payments || []).reduce((sum: number, payment: any) => sum + Number(payment.amount || 0), 0),
+    );
+    const outstandingBalance = Number(
+      detailedData.outstanding_balance ?? Math.max(0, finalPayable - amountPaid),
+    );
 
     return (
       <div className="space-y-4 md:space-y-8 pb-4 md:pb-20">
+        {adjustmentNotice && (
+          <div
+            role={adjustmentNotice.type === 'error' ? 'alert' : 'status'}
+            className={`rounded-xl border px-4 py-3 text-sm font-bold ${
+              adjustmentNotice.type === 'success'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                : 'border-rose-200 bg-rose-50 text-rose-700'
+            }`}
+          >
+            {adjustmentNotice.text}
+          </div>
+        )}
         {/* Header */}
         <div className="flex flex-col gap-3 md:flex-row md:gap-6 md:justify-between md:items-start md:items-end">
           <div className="flex items-center gap-3 md:gap-6">
@@ -598,7 +920,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                 onClick={() => setPayingTarget({
                   recipientName: detailedData.customer.name,
                   recipientId: String(detailedData.customer.id),
-                  amount: finalPayable,
+                  amount: outstandingBalance,
                   phone: detailedData.customer.phone,
                   upiId: detailedData.customer.upi_id,
                   bankName: detailedData.customer.bank_name,
@@ -802,6 +1124,18 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                           <td className="py-3 text-xs md:text-sm font-bold text-slate-700">{t('remainingBalance')}</td>
                           <td className="py-3 text-xs md:text-sm font-bold text-orange-600 text-right">₹{remainingBalance.toFixed(2)}</td>
                         </tr>
+                        <tr>
+                          <td className="py-3 text-xs md:text-sm font-bold text-slate-700">{t('originalBillAmount')}</td>
+                          <td className="py-3 text-xs md:text-sm font-black text-slate-700 text-right">₹{originalBillAmount.toFixed(2)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-3 text-xs md:text-sm font-bold text-slate-700">{t('otherCharges')}</td>
+                          <td className="py-3 text-xs md:text-sm font-black text-emerald-600 text-right">+ ₹{otherCharges.toFixed(2)}</td>
+                        </tr>
+                        <tr>
+                          <td className="py-3 text-xs md:text-sm font-bold text-slate-700">{t('discountAdjustment')}</td>
+                          <td className="py-3 text-xs md:text-sm font-black text-rose-500 text-right">− ₹{discountAdjustment.toFixed(2)}</td>
+                        </tr>
                         <tr className="bg-white/50">
                           <td className="py-4 text-sm md:text-base font-black text-slate-900">{t('finalNetSettlement')}</td>
                           <td className="py-4 text-xl md:text-2xl font-display font-bold text-slate-900 text-right text-emerald-700">₹{finalPayable.toFixed(2)}</td>
@@ -816,15 +1150,72 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                         { label: `${t('cattleFeedReduction')} (${cattleFeedReductionQuantity} ${t('sacks')})`, value: `− ₹${cattleFeedReduction.toFixed(2)}`, valueClass: 'font-black text-rose-500' },
                         { label: t('netCattleFeed'), value: `₹${netCattleFeed.toFixed(2)}`, valueClass: 'font-bold text-emerald-600' },
                         { label: t('remainingBalance'), value: `₹${remainingBalance.toFixed(2)}`, valueClass: 'font-bold text-orange-600' },
+                        { label: t('originalBillAmount'), value: `₹${originalBillAmount.toFixed(2)}`, valueClass: 'font-black text-slate-700' },
+                        { label: t('otherCharges'), value: `+ ₹${otherCharges.toFixed(2)}`, valueClass: 'font-black text-emerald-600' },
+                        { label: t('discountAdjustment'), value: `− ₹${discountAdjustment.toFixed(2)}`, valueClass: 'font-black text-rose-500' },
                         { label: t('finalNetSettlement'), value: `₹${finalPayable.toFixed(2)}`, valueClass: 'text-base font-black text-emerald-700' },
                       ].map((row, index) => (
-                        <div key={index} className={`flex items-start justify-between gap-4 py-3 ${index === 6 ? 'bg-white/50 px-2' : ''}`}>
-                          <p className={`text-xs ${index === 6 ? 'font-black text-slate-900' : 'font-semibold text-slate-600'}`}>{row.label}</p>
+                        <div key={index} className={`flex items-start justify-between gap-4 py-3 ${index === 9 ? 'bg-white/50 px-2' : ''}`}>
+                          <p className={`text-xs ${index === 9 ? 'font-black text-slate-900' : 'font-semibold text-slate-600'}`}>{row.label}</p>
                           <p className={`shrink-0 text-right text-xs ${row.valueClass}`}>{row.value}</p>
                         </div>
                       ))}
                     </div>
                   </div>
+
+                  {!isCustomer && !isWorker && (
+                    <div className="mt-4 rounded-2xl border border-slate-100 bg-white p-3 md:p-4">
+                      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                        <div>
+                          <p className="text-xs font-black text-slate-800">{t('adjustmentHistory')}</p>
+                          <p className="mt-0.5 text-[10px] font-medium text-slate-500">{t('outstandingBalance')}: ₹{outstandingBalance.toFixed(2)}</p>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={openAdjustmentForDetails}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-black text-white hover:bg-emerald-700"
+                          >
+                            <Pencil size={13} /> {t('adjustBill')}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (showAdjustmentHistory) setShowAdjustmentHistory(false);
+                              else void loadAdjustmentHistory();
+                            }}
+                            disabled={isLoadingAdjustmentHistory}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 px-3 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                          >
+                            <History size={13} /> {isLoadingAdjustmentHistory ? t('loading') : t(showAdjustmentHistory ? 'hideHistory' : 'viewHistory')}
+                          </button>
+                        </div>
+                      </div>
+                      {showAdjustmentHistory && (
+                        <div className="mt-3 space-y-2 border-t border-slate-100 pt-3">
+                          {adjustmentHistory.length === 0 ? (
+                            <p className="py-2 text-center text-xs font-medium text-slate-400">{t('noAdjustmentHistory')}</p>
+                          ) : adjustmentHistory.map((entry) => (
+                            <div key={entry.id} className="rounded-xl bg-slate-50 px-3 py-2.5">
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[10px] text-slate-500">
+                                <span>{new Date(entry.updated_at).toLocaleString(lang === 'ta' ? 'ta-IN' : 'en-IN')}</span>
+                                <span>{t('updatedBy')}: {entry.updated_by}</span>
+                              </div>
+                              <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                                <span className="text-slate-500">{t('originalBillAmount')}: ₹{Number(entry.original_amount).toFixed(2)}</span>
+                                <span className="text-slate-500">{t('finalBillAmount')}: <b className="text-emerald-700">₹{Number(entry.final_bill_amount).toFixed(2)}</b></span>
+                                <span className="text-slate-500">{t('otherCharges')}: ₹{Number(entry.other_charges).toFixed(2)}</span>
+                                <span className="text-slate-500">{t('discountAdjustment')}: ₹{Number(entry.discount_adjustment).toFixed(2)}</span>
+                                <span className="col-span-2 text-slate-400">
+                                  {t('previousAdjustment')}: +₹{Number(entry.previous_other_charges).toFixed(2)} / −₹{Number(entry.previous_discount_adjustment).toFixed(2)}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   
                   <div className="mt-4 md:mt-8 grid grid-cols-2 gap-3 md:gap-4">
                     <div className="p-3 md:p-6 rounded-xl md:rounded-2xl bg-blue-50/50 border border-blue-100">
@@ -836,6 +1227,10 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                       <p className="text-[9px] md:text-[10px] font-black text-rose-400 uppercase tracking-widest mb-0.5 md:mb-1">{t('remainingDebt')}</p>
                       <p className="text-base md:text-xl font-display font-bold text-rose-600">₹{((detailedData as any).advanceBalance || 0).toFixed(0)}</p>
                       <p className="text-[8px] text-rose-400 font-bold mt-1 uppercase italic hidden md:block">{t('carryForward')}</p>
+                    </div>
+                    <div className="col-span-2 p-3 md:p-6 rounded-xl md:rounded-2xl bg-emerald-50/50 border border-emerald-100">
+                      <p className="text-[9px] md:text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-0.5 md:mb-1">{t('outstandingBalance')}</p>
+                      <p className="text-base md:text-xl font-display font-bold text-emerald-700">₹{outstandingBalance.toFixed(2)}</p>
                     </div>
                   </div>
                 </div>
@@ -1043,7 +1438,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                           onClick={() => setPayingTarget({
                             recipientName: detailedData.customer?.name || 'Farmer',
                             recipientId: String(detailedData.customer?.id || viewingDetails),
-                            amount: finalPayable,
+                            amount: outstandingBalance,
                             phone: detailedData.customer?.phone,
                             upiId: detailedData.customer?.upi_id,
                             bankName: detailedData.customer?.bank_name,
@@ -1527,6 +1922,12 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
           singlePayment={pdfPaymentTarget}
         />
 
+        <BillAdjustmentModal
+          target={adjustmentTarget}
+          onClose={() => setAdjustmentTarget(null)}
+          onUpdated={handleAdjustmentUpdated}
+        />
+
         {/* Receipt History Modal */}
         <ReceiptHistoryModal
           isOpen={showHistoryModal}
@@ -1538,6 +1939,18 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
 
   return (
     <div className="space-y-4 md:space-y-8">
+      {adjustmentNotice && (
+        <div
+          role={adjustmentNotice.type === 'error' ? 'alert' : 'status'}
+          className={`rounded-xl border px-4 py-3 text-sm font-bold ${
+            adjustmentNotice.type === 'success'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : 'border-rose-200 bg-rose-50 text-rose-700'
+          }`}
+        >
+          {adjustmentNotice.text}
+        </div>
+      )}
       {/* Header */}
       <div className="flex flex-col gap-3 md:flex-row md:gap-6 md:justify-between md:items-start md:items-end">
         <div>
@@ -1667,16 +2080,34 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                       }`}>
                         ₹{record.final_payable.toFixed(0)}
                       </span>
+                      <p className="mt-1 text-[10px] font-semibold text-slate-400">
+                        {t('outstandingBalance')}: ₹{record.outstanding_balance.toFixed(2)}
+                      </p>
+                      {(record.other_charges > 0 || record.discount_adjustment > 0) && (
+                        <p className="mt-0.5 text-[9px] font-medium text-slate-400">
+                          ₹{record.original_bill_amount.toFixed(2)} + ₹{record.other_charges.toFixed(2)} − ₹{record.discount_adjustment.toFixed(2)}
+                        </p>
+                      )}
                     </td>
                   )}
                   <td className="px-4 md:px-6 py-4 md:py-5 text-center">
                     <div className="flex items-center justify-center gap-1.5">
-                      {!isWorker && record.final_payable > 0 && (
+                      {!isWorker && !isCustomer && (
+                        <button
+                          type="button"
+                          onClick={() => openAdjustmentForRecord(record)}
+                          className="inline-flex h-9 items-center gap-1 rounded-xl border border-amber-200 bg-amber-50 px-2.5 text-[10px] font-black text-amber-800 hover:bg-amber-100"
+                          title={t('adjustBill')}
+                        >
+                          <Pencil size={12} /> {t('adjust')}
+                        </button>
+                      )}
+                      {!isWorker && record.outstanding_balance > 0 && (
                         <button
                           onClick={() => setPayingTarget({
                             recipientName: record.name,
                             recipientId: record.customer_id,
-                            amount: record.final_payable,
+                            amount: record.outstanding_balance,
                             phone: record.phone,
                             upiId: record.upi_id,
                             bankName: record.bank_name,
@@ -1803,16 +2234,32 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                 <div className="text-center">
                   <p className="text-[9px] text-emerald-600 uppercase font-black tracking-wider">{t('netPay')}</p>
                   <p className="text-sm font-display font-black text-emerald-700">₹{record.final_payable.toFixed(0)}</p>
+                  <p className="mt-0.5 text-[9px] font-semibold text-slate-400">{t('outstandingBalance')}: ₹{record.outstanding_balance.toFixed(2)}</p>
+                </div>
+                <div className="col-span-3 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 border-t border-slate-200 pt-2 text-[9px] font-semibold text-slate-500">
+                  <span>{t('originalBillAmount')}: ₹{record.original_bill_amount.toFixed(2)}</span>
+                  <span>+ ₹{record.other_charges.toFixed(2)} {t('otherCharges').replace(' (₹)', '')}</span>
+                  <span>− ₹{record.discount_adjustment.toFixed(2)} {t('discountAdjustment').replace(' (₹)', '')}</span>
                 </div>
               </div>
             )}
 
-            {!isWorker && record.final_payable > 0 && (
+            {!isWorker && !isCustomer && (
+              <button
+                type="button"
+                onClick={() => openAdjustmentForRecord(record)}
+                className="w-full rounded-xl border border-amber-200 bg-amber-50 py-2.5 text-xs font-black text-amber-800 hover:bg-amber-100"
+              >
+                <span className="inline-flex items-center justify-center gap-1.5"><Pencil size={13} /> {t('adjustBill')}</span>
+              </button>
+            )}
+
+            {!isWorker && record.outstanding_balance > 0 && (
               <button
                 onClick={() => setPayingTarget({
                   recipientName: record.name,
                   recipientId: record.customer_id,
-                  amount: record.final_payable,
+                  amount: record.outstanding_balance,
                   phone: record.phone,
                   upiId: record.upi_id,
                   bankName: record.bank_name,
@@ -1822,7 +2269,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
                 })}
                 className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 shadow-sm touch-btn"
               >
-                <QrCode size={14} /> Pay ₹{record.final_payable.toFixed(0)} via UPI
+                <QrCode size={14} /> Pay ₹{record.outstanding_balance.toFixed(0)} via UPI
               </button>
             )}
           </motion.div>
@@ -1854,7 +2301,7 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
             <div className="bento-card bg-slate-900 text-white shadow-xl">
               <p className="text-[10px] text-slate-400 font-black uppercase tracking-[0.2em] mb-1 md:mb-2">{t('netPayout')}</p>
               <p className="text-xl md:text-3xl font-display font-bold tracking-tight text-emerald-400">
-                ₹{filteredBilling.reduce((acc: any, curr: any) => acc + curr.final_payable, 0).toFixed(0)}
+                ₹{filteredBilling.reduce((acc: any, curr: any) => acc + curr.outstanding_balance, 0).toFixed(0)}
               </p>
             </div>
           </>
@@ -1894,6 +2341,12 @@ export default function Billing({ customerId, isWorker = false, workerId, isCust
         selectedMonth={selectedMonth}
         cycleInfo={currentCycleInfo}
         singlePayment={pdfPaymentTarget}
+      />
+
+      <BillAdjustmentModal
+        target={adjustmentTarget}
+        onClose={() => setAdjustmentTarget(null)}
+        onUpdated={handleAdjustmentUpdated}
       />
 
       {/* Receipt History Modal */}

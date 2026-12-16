@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { BellRing, Loader2, Search, Send, Users } from 'lucide-react';
 import { useTranslation } from '../i18n';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface VendorRecipient {
   id: number;
@@ -26,6 +27,7 @@ function requestId() {
 
 export default function VendorMessagesAdmin() {
   const { t, lang } = useTranslation();
+  const { confirm, dialog } = useAppDialog();
   const [vendors, setVendors] = useState<VendorRecipient[]>([]);
   const [history, setHistory] = useState<VendorMessageHistory[]>([]);
   const [search, setSearch] = useState('');
@@ -111,7 +113,12 @@ export default function VendorMessagesAdmin() {
     const recipientLabel = sendToAll
       ? t('allVendors')
       : t('selectedVendors').replace('{count}', String(recipientCount));
-    if (!window.confirm(t('confirmSendVendorMessage').replace('{title}', title.trim()).replace('{recipients}', recipientLabel))) return;
+    if (!(await confirm({
+      title: t('confirmAnnouncement'),
+      message: t('confirmSendVendorMessage').replace('{title}', title.trim()).replace('{recipients}', recipientLabel),
+      confirmLabel: t('confirmAndSend'),
+      cancelLabel: t('cancel'),
+    }))) return;
     setSending(true);
     setError('');
     setNotice('');
@@ -273,6 +280,7 @@ export default function VendorMessagesAdmin() {
           </div>
         )}
       </section>
+      {dialog}
     </div>
   );
 }

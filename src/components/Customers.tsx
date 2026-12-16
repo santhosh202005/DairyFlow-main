@@ -8,12 +8,12 @@ import { useDebouncedValue } from '../hooks/useDebouncedValue';
 import { CardGridSkeleton, TableSkeleton } from './Skeleton';
 import { normalizeSearchText } from '../utils/search';
 import { useTranslation } from '../i18n';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface CustomersProps {
   vendorId?: string;
   isVendor?: boolean;
   readOnly?: boolean;
-  isAdmin?: boolean;
 }
 
 const getAuthHeaders = (): Record<string, string> => {
@@ -24,16 +24,17 @@ const getAuthHeaders = (): Record<string, string> => {
 function CustomerStatusBadge({ customer }: { customer: Customer }) {
   const { t } = useTranslation();
   if (customer.status === 'deactivated') {
-    return <span className="inline-flex items-center gap-1 rounded-full bg-rose-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-rose-700">{t('deactivatedStatus')}</span>;
+    return <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-rose-50 px-2.5 py-1 text-[9px] font-black uppercase tracking-wide text-rose-700">{t('deactivatedStatus')}</span>;
   }
   if (customer.reactivated_at) {
-    return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('reactivatedStatus')}</span>;
+    return <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('reactivatedStatus')}</span>;
   }
-  return <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('activeStatus')}</span>;
+  return <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('activeStatus')}</span>;
 }
 
-export default function Customers({ vendorId, isVendor, readOnly = false, isAdmin = false }: CustomersProps) {
+export default function Customers({ vendorId, isVendor, readOnly = false }: CustomersProps) {
   const { t } = useTranslation();
+  const { confirm, showAlert, dialog } = useAppDialog();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [vendorOverview, setVendorOverview] = useState<any[] | null>(null);
   const [isLoading, setIsLoading] = useState(true);
@@ -72,7 +73,6 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
   useEffect(() => {
     setIsLoading(true);
     if (readOnly) {
-      // Admin: fetch vendor overview (counts per vendor)
       fetch('/api/admin/overview', { headers: getAuthHeaders() })
         .then(res => res.json())
         .then((data) => {
@@ -80,8 +80,9 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
         })
         .catch(() => setVendorOverview([]))
         .finally(() => setIsLoading(false));
+    } else {
+      fetchCustomers();
     }
-    fetchCustomers();
   }, [vendorId, readOnly]);
 
   const fetchCustomers = () => {
@@ -121,9 +122,24 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Are you sure you want to delete this customer?')) return;
-    await fetch(`/api/customers/${id}`, { method: 'DELETE', headers: getAuthHeaders() });
-    fetchCustomers();
+    if (!(await confirm({
+      title: t('deleteRecord'),
+      message: 'Are you sure you want to delete this customer?',
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      tone: 'danger',
+    }))) return;
+    try {
+      const response = await fetch(`/api/customers/${id}`, { method: 'DELETE', headers: getAuthHeaders() });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result?.message || 'Unable to delete customer.');
+      fetchCustomers();
+    } catch (error) {
+      showAlert({
+        title: 'Unable to delete customer',
+        message: error instanceof Error ? error.message : 'Please check your connection and try again.',
+      });
+    }
   };
 
   const handleStatusChange = (customer: Customer) => {
@@ -177,7 +193,10 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
       setStatusHistory(Array.isArray(data) ? data : []);
     } catch (error) {
       console.error('[Customers] Status history load failed:', error);
-      window.alert(error instanceof Error ? error.message : 'Unable to load status history.');
+      showAlert({
+        title: t('profileStatusHistory'),
+        message: error instanceof Error ? error.message : 'Unable to load status history.',
+      });
       setHistoryCustomer(null);
     }
   };
@@ -207,44 +226,59 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
   });
 
   return (
-    <div className="space-y-4 md:space-y-6">
-      {/* Search + Add */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex-1 sm:max-w-xs">
+    <div className="min-w-0 w-full space-y-5 md:space-y-7">
+      <section className="overflow-hidden rounded-3xl border border-emerald-100 bg-gradient-to-br from-white via-white to-emerald-50/70 p-4 shadow-sm sm:p-5">
+        <div className="flex min-w-0 items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-[10px] font-extrabold uppercase tracking-[0.18em] text-emerald-700">DairyFlow</p>
+            <h2 className="mt-1 truncate font-display text-xl font-extrabold tracking-tight text-slate-900 sm:text-2xl">{t(readOnly ? 'vendors' : 'farmers')}</h2>
+          </div>
+          <div className="inline-flex shrink-0 items-center gap-2 rounded-2xl border border-white bg-white/90 px-3 py-2 shadow-sm">
+            <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+              <User size={17} />
+            </span>
+            <span className="text-right">
+              <span className="block font-mono text-base font-extrabold leading-tight text-slate-900">{readOnly ? (vendorOverview?.length ?? 0) : customers.length}</span>
+              <span className="block text-[9px] font-bold uppercase tracking-wide text-slate-500">{t(readOnly ? 'vendors' : 'totalCustomers')}</span>
+            </span>
+          </div>
+        </div>
+        <div className="mt-4 flex min-w-0 flex-col gap-2.5 sm:flex-row sm:items-center">
+          <div className="min-w-0 flex-1">
           <SearchBar
             value={search}
             onChange={setSearch}
-            placeholder="Search customers by name or ID..."
+            placeholder={t(readOnly ? 'searchVendorsLabel' : 'searchFarmers')}
             className="w-full"
           />
+          </div>
+          {!readOnly && (
+            <button
+              onClick={() => {
+                setEditingCustomer(null);
+                setFormData({ name: '', phone: '', address: '', username: '', password: '', default_rate: 30, gender: 'male', bank_name: '', account_number: '', ifsc_code: '', upi_id: '' });
+                setIsModalOpen(true);
+              }}
+              className="flex min-h-12 w-full shrink-0 items-center justify-center gap-2 rounded-2xl bg-emerald-600 px-5 text-sm font-extrabold text-white shadow-md shadow-emerald-900/10 transition-colors hover:bg-emerald-700 touch-btn sm:w-auto"
+            >
+              <Plus size={18} strokeWidth={2.5} />
+              {t('addCustomer')}
+            </button>
+          )}
+          {readOnly && (
+            <span className="inline-flex min-h-12 items-center justify-center gap-2 rounded-2xl bg-slate-100 px-4 text-sm font-semibold text-slate-500">
+              <span aria-hidden="true">👁️</span> View Only
+            </span>
+          )}
         </div>
-        {!readOnly && (
-          <button
-            onClick={() => {
-              setEditingCustomer(null);
-              setFormData({ name: '', phone: '', address: '', username: '', password: '', default_rate: 30, gender: 'male', bank_name: '', account_number: '', ifsc_code: '', upi_id: '' });
-              setIsModalOpen(true);
-            }}
-            className="flex items-center justify-center gap-2 bg-emerald-600 text-white px-5 py-3 rounded-xl hover:bg-emerald-700 transition-colors shadow-sm font-bold text-sm touch-btn w-full sm:w-auto"
-          >
-            <Plus size={18} />
-            Add Customer
-          </button>
-        )}
-        {readOnly && (
-          <span className="inline-flex items-center gap-2 px-4 py-2 bg-slate-100 text-slate-500 rounded-xl text-sm font-medium">
-            👁️ View Only
-          </span>
-        )}
-      </div>
+      </section>
 
       {isLoading ? (
         readOnly ? <CardGridSkeleton count={3} /> : <TableSkeleton rows={6} cols={4} />
       ) : (
         <>
-          {/* Preserve the admin's vendor overview while also exposing customer status controls. */}
           {readOnly && (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+        <div className="grid min-w-0 grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3 sm:gap-4">
           {(filteredVendors.length === 0) ? (
             <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center col-span-full">
               <div className="w-12 h-12 rounded-xl bg-slate-50 flex items-center justify-center text-slate-200 mx-auto mb-3">
@@ -254,15 +288,14 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
             </div>
           ) : (
             filteredVendors.map((v: any) => (
-              <div key={v.id} className="bg-white rounded-2xl border border-slate-100 p-4 shadow-soft">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h3 className="font-bold text-slate-900">{v.name}</h3>
-                    <p className="text-xs text-slate-500">@{v.username}</p>
+              <div key={v.id} className="min-w-0 overflow-hidden rounded-2xl border border-slate-100 bg-white p-4 shadow-soft transition-shadow hover:shadow-medium sm:p-5">
+                <div className="flex min-w-0 items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <h3 className="break-words text-sm font-extrabold leading-snug text-slate-900 sm:text-base">{v.name}</h3>
                   </div>
-                  <div className="text-center">
-                    <p className="text-2xl font-bold text-slate-900">{v.customer_count}</p>
-                    <p className="text-xs text-slate-500">Farmers</p>
+                  <div className="flex min-w-[4rem] shrink-0 flex-col items-center rounded-2xl border border-emerald-100 bg-emerald-50 px-3 py-2">
+                    <p className="font-mono text-xl font-extrabold leading-tight text-emerald-800">{v.customer_count}</p>
+                    <p className="text-[9px] font-bold uppercase tracking-wide text-emerald-700">{t('farmers')}</p>
                   </div>
                 </div>
               </div>
@@ -270,9 +303,9 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
           )}
         </div>
           )}
-          {(!readOnly || isAdmin) && (
+          {!readOnly && (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="grid min-w-0 grid-cols-3 gap-2 sm:gap-3">
             {([
               { filter: 'all', label: 'allCustomers', count: customers.length, active: 'border-slate-300 bg-slate-50' },
               { filter: 'active', label: 'activeCustomers', count: activeCount, active: 'border-emerald-300 bg-emerald-50' },
@@ -282,14 +315,15 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
                 key={filter}
                 type="button"
                 onClick={() => setStatusFilter(filter)}
-                className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                aria-pressed={statusFilter === filter}
+                className={`flex min-w-0 items-center justify-between gap-1.5 rounded-2xl border p-3 text-left shadow-sm transition-colors sm:px-4 ${
                   statusFilter === filter
                     ? active
                     : 'border-slate-100 bg-white hover:bg-slate-50'
                 }`}
               >
-                <span className="text-xs font-bold text-slate-600">{t(label)}</span>
-                <span className={`text-sm font-black ${filter === 'deactivated' ? 'text-rose-600' : filter === 'active' ? 'text-emerald-600' : 'text-slate-800'}`}>{count}</span>
+                <span className="min-w-0 text-[10px] font-bold leading-tight text-slate-600 sm:text-xs">{t(label)}</span>
+                <span className={`shrink-0 font-mono text-base font-black sm:text-lg ${filter === 'deactivated' ? 'text-rose-600' : filter === 'active' ? 'text-emerald-600' : 'text-slate-800'}`}>{count}</span>
               </button>
             ))}
           </div>
@@ -311,7 +345,7 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
                       <td className="p-3 md:p-4 font-medium text-slate-900 text-sm leading-tight">
                         <div>
                           <div className="flex flex-wrap items-center gap-2">
-                            <p className="font-bold text-slate-900">{customer.name}</p>
+                            <p className="break-words font-bold text-slate-900">{customer.name}</p>
                             <CustomerStatusBadge customer={customer} />
                           </div>
                           <p className="text-xs text-slate-400 md:hidden mt-0.5">{customer.phone}</p>
@@ -398,14 +432,14 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
           </div>
 
           {/* Mobile card list */}
-          <div className="sm:hidden space-y-2.5">
+          <div className="space-y-3 sm:hidden">
             {filteredCustomers.length === 0 && (
-              <div className="bg-white rounded-2xl border border-slate-100 p-8 text-center">
-                <div className="w-12 h-12 rounded-xl bg-slate-50 flex items-center justify-center text-slate-200 mx-auto mb-3">
+              <div className="rounded-3xl border border-slate-100 bg-white p-8 text-center shadow-sm">
+                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-300">
                   <User size={24} />
                 </div>
-                <p className="text-sm font-bold text-slate-400">No Customers</p>
-                <p className="text-xs text-slate-300 mt-1">Tap "Add Customer" to register a farmer.</p>
+                <p className="text-sm font-bold text-slate-500">No Customers</p>
+                {!readOnly && <p className="mt-1 text-xs text-slate-400">Tap “Add Customer” to register a farmer.</p>}
               </div>
             )}
             {filteredCustomers.map((customer) => (
@@ -413,35 +447,38 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
                 key={customer.id}
                 initial={{ opacity: 0, y: 6 }}
                 animate={{ opacity: 1, y: 0 }}
-                className="bg-white rounded-xl border border-slate-100 p-4 shadow-soft"
+                className="overflow-hidden rounded-2xl border border-slate-100 bg-white p-4 shadow-soft transition-shadow hover:shadow-medium"
               >
-                <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3 flex-1 min-w-0">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center text-emerald-600 font-black text-sm flex-shrink-0">
+                <div className="flex min-w-0 items-start gap-3">
+                    <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-50 to-emerald-100 text-sm font-black text-emerald-700 ring-1 ring-emerald-100">
                       {String(customer.name || '?').charAt(0).toUpperCase()}
                     </div>
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <p className="font-bold text-slate-900 text-sm truncate">{customer.name}</p>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <p className="min-w-0 break-words text-sm font-extrabold leading-tight text-slate-900">{customer.name}</p>
                         <CustomerStatusBadge customer={customer} />
                       </div>
-                      <div className="flex items-center gap-3 mt-0.5">
+                      <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
                         {customer.phone && (
-                          <span className="text-[11px] text-slate-400 flex items-center gap-1">
-                            <Phone size={10} />
-                            {customer.phone}
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-slate-500">
+                            <Phone size={13} className="shrink-0 text-slate-400" />
+                            <span className="break-all">{customer.phone}</span>
                           </span>
                         )}
-                        <span className="text-[11px] text-emerald-600 font-bold">₹{customer.default_rate || 30}/L</span>
+                        <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-extrabold text-emerald-700">
+                          <Milk size={12} /> ₹{customer.default_rate || 30}/L
+                        </span>
                       </div>
                     </div>
-                  </div>
-                  <div className="flex items-center gap-1 flex-shrink-0">
+                </div>
+                <div className="mt-4 flex flex-wrap items-center gap-1 border-t border-slate-100 pt-3">
                     <button
                       onClick={() => setHistoryCustomerId(customer.id)}
-                      className="p-2 text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors touch-btn"
+                      title="View Milk History"
+                      aria-label={`View milk history for ${customer.name}`}
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-emerald-700 transition-colors hover:bg-emerald-50"
                     >
-                      <Milk size={16} />
+                      <Milk size={17} />
                     </button>
                     {!readOnly && (
                       <>
@@ -463,15 +500,19 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
                             });
                             setIsModalOpen(true);
                           }}
-                          className="p-2 text-blue-600 hover:bg-blue-50 rounded-lg transition-colors touch-btn"
+                          title="Edit customer"
+                          aria-label={`Edit ${customer.name}`}
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-blue-600 transition-colors hover:bg-blue-50"
                         >
-                          <Edit2 size={16} />
+                          <Edit2 size={17} />
                         </button>
                         <button
                           onClick={() => handleDelete(customer.id)}
-                          className="p-2 text-red-600 hover:bg-red-50 rounded-lg transition-colors touch-btn"
+                          title="Delete customer"
+                          aria-label={`Delete ${customer.name}`}
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-rose-600 transition-colors hover:bg-rose-50"
                         >
-                          <Trash2 size={16} />
+                          <Trash2 size={17} />
                         </button>
                       </>
                     )}
@@ -482,21 +523,21 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
                           onClick={() => handleStatusChange(customer)}
                           title={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
                           aria-label={customer.status === 'deactivated' ? t('reactivateProfile') : t('deactivateProfile')}
-                          className={`p-2 rounded-lg transition-colors touch-btn ${customer.status === 'deactivated' ? 'text-emerald-600 hover:bg-emerald-50' : 'text-rose-600 hover:bg-rose-50'}`}
+                          className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl transition-colors ${customer.status === 'deactivated' ? 'text-emerald-700 hover:bg-emerald-50' : 'text-rose-600 hover:bg-rose-50'}`}
                         >
-                          {customer.status === 'deactivated' ? <CheckCircle2 size={16} /> : <ShieldAlert size={16} />}
+                          {customer.status === 'deactivated' ? <CheckCircle2 size={17} /> : <ShieldAlert size={17} />}
                         </button>
                         <button
                           type="button"
                           onClick={() => openStatusHistory(customer)}
                           title="Status History"
-                          className="p-2 text-slate-500 hover:bg-slate-100 rounded-lg transition-colors touch-btn"
+                          aria-label={`View status history for ${customer.name}`}
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-500 transition-colors hover:bg-slate-100"
                         >
-                          <History size={16} />
+                          <History size={17} />
                         </button>
                       </>
                     )}
-                  </div>
                 </div>
               </motion.div>
             ))}
@@ -819,6 +860,7 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
           </div>
         </div>
       )}
+      {dialog}
     </div>
   );
 }

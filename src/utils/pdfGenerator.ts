@@ -114,7 +114,12 @@ export interface MonthlyBillData {
   totalFeedAmount: number;
   cattleFeedReduction: number;
   netCattleFeed: number;
+  originalBillAmount?: number;
+  otherCharges?: number;
+  discountAdjustment?: number;
+  amountPaid?: number;
   finalPayable: number;
+  outstandingBalance?: number;
   advanceBalance: number;
   previousMonthAdvanceBalance: number;
 }
@@ -1283,6 +1288,11 @@ export async function generateMonthlyBill(
       { label: 'Current Month Cash Advances', value: formatINR(data.totalCashAdvances, 2) },
       { label: 'Bill Deductions', value: formatINR(data.totalBillDeductions, 2) },
       { label: 'Net Cattle Feed Charges', value: formatINR(data.netCattleFeed, 2) },
+      { label: 'Original Bill Amount', value: formatINR(data.originalBillAmount ?? data.finalPayable, 2) },
+      { label: 'Other Charges', value: formatINR(data.otherCharges || 0, 2) },
+      { label: 'Discount / Adjustment', value: formatINR(data.discountAdjustment || 0, 2) },
+      { label: 'Payments Already Received', value: formatINR(data.amountPaid || 0, 2) },
+      { label: 'Outstanding Balance', value: formatINR(data.outstandingBalance ?? data.finalPayable, 2) },
     ];
 
     const pageWidth = doc.internal.pageSize.getWidth();

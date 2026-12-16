@@ -38,8 +38,11 @@ import { loadStoredAuth } from '../auth';
 import { useTranslation } from '../i18n';
 import {
   calculateMonthlyAdvanceBalance,
-  calculateMonthlyNetSettlement,
 } from '../utils/advanceBalance';
+import {
+  calculateAdjustedBillAmount,
+  calculateOutstandingBalance,
+} from '../utils/billingAdjustments';
 
 export type DocType = 'bill' | 'milk' | 'feed' | 'payment';
 
@@ -67,6 +70,12 @@ interface BillingPdfModalProps {
     currentMonthCashAdvances?: number;
     currentMonthAdvanceAdjustments?: number;
     advanceBalance?: number;
+    original_bill_amount?: number;
+    other_charges?: number;
+    discount_adjustment?: number;
+    final_payable?: number;
+    amount_paid?: number;
+    outstanding_balance?: number;
   } | null;
   selectedMonth: string;
   cycleInfo: {
@@ -163,11 +172,23 @@ export default function BillingPdfModal({
   const netCattleFeed = Math.max(0, totalFeedAmount - cattleFeedReduction);
 
   const advanceBalance = monthlyAdvanceBalance.closingBalance;
-  const finalPayable = calculateMonthlyNetSettlement(
-    totalMilkAmount,
-    totalCashAdvances,
-    totalBillDeductions,
-    netCattleFeed
+  const originalBillAmount = Number(
+    detailedData?.original_bill_amount ??
+    Math.max(0, totalMilkAmount - totalBillDeductions - cattleFeedReduction),
+  );
+  const otherCharges = Number(detailedData?.other_charges || 0);
+  const discountAdjustment = Number(detailedData?.discount_adjustment || 0);
+  const finalPayable = Number(
+    detailedData?.final_payable ??
+    calculateAdjustedBillAmount(originalBillAmount, otherCharges, discountAdjustment),
+  );
+  const amountPaid = Number(
+    detailedData?.amount_paid ??
+    payments.reduce((total, payment) => total + (Number(payment.amount) || 0), 0),
+  );
+  const outstandingBalance = Number(
+    detailedData?.outstanding_balance ??
+    calculateOutstandingBalance(finalPayable, amountPaid),
   );
 
   // Trigger PDF Generation and action
@@ -265,7 +286,12 @@ export default function BillingPdfModal({
           totalFeedAmount,
           cattleFeedReduction,
           netCattleFeed,
+          originalBillAmount,
+          otherCharges,
+          discountAdjustment,
+          amountPaid,
           finalPayable,
+          outstandingBalance,
           advanceBalance,
           previousMonthAdvanceBalance: monthlyAdvanceBalance.openingBalance,
         });
@@ -495,6 +521,26 @@ export default function BillingPdfModal({
                     <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t('netPayable')}</span>
                     <span className="font-black text-emerald-700">{formatINR(finalPayable, 0)}</span>
                   </div>
+                  {activeTab === 'bill' && (
+                    <>
+                      <div>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t('originalBillAmount')}</span>
+                        <span className="font-bold text-slate-800">{formatINR(originalBillAmount, 2)}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t('otherCharges')}</span>
+                        <span className="font-bold text-emerald-700">{formatINR(otherCharges, 2)}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t('discountAdjustment')}</span>
+                        <span className="font-bold text-rose-600">{formatINR(discountAdjustment, 2)}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider block">{t('outstandingBalance')}</span>
+                        <span className="font-black text-emerald-700">{formatINR(outstandingBalance, 2)}</span>
+                      </div>
+                    </>
+                  )}
                 </>
               )}
 

@@ -17,6 +17,7 @@ import { motion } from 'motion/react';
 import { getReceiptHistory, formatINR, ReceiptHistoryItem } from '../utils/pdfGenerator';
 import { useTranslation } from '../i18n';
 import { normalizeSearchText } from '../utils/search';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface ReceiptHistoryModalProps {
   isOpen: boolean;
@@ -25,6 +26,7 @@ interface ReceiptHistoryModalProps {
 
 export default function ReceiptHistoryModal({ isOpen, onClose }: ReceiptHistoryModalProps) {
   const { t, lang } = useTranslation();
+  const { confirm, dialog } = useAppDialog();
   const [history, setHistory] = useState<ReceiptHistoryItem[]>([]);
   const [search, setSearch] = useState('');
 
@@ -51,8 +53,14 @@ export default function ReceiptHistoryModal({ isOpen, onClose }: ReceiptHistoryM
     );
   });
 
-  const clearHistory = () => {
-    if (window.confirm(t('clearReceiptHistoryConfirm'))) {
+  const clearHistory = async () => {
+    if (await confirm({
+      title: t('deleteRecord'),
+      message: t('clearReceiptHistoryConfirm'),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      tone: 'danger',
+    })) {
       localStorage.removeItem('dairyflow_receipt_history');
       setHistory([]);
     }
@@ -206,6 +214,7 @@ export default function ReceiptHistoryModal({ isOpen, onClose }: ReceiptHistoryM
           </button>
         </div>
       </motion.div>
+      {dialog}
     </div>
   );
 }

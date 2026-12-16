@@ -162,6 +162,23 @@ export interface BillingRecord {
   remaining_feed_balance: number;
   final_payable: number;
   advance_balance: number;
+  original_bill_amount: number;
+  other_charges: number;
+  discount_adjustment: number;
+  amount_paid: number;
+  outstanding_balance: number;
+}
+
+export interface BillAdjustmentHistoryRecord {
+  id: number;
+  original_amount: number;
+  previous_other_charges: number;
+  previous_discount_adjustment: number;
+  other_charges: number;
+  discount_adjustment: number;
+  final_bill_amount: number;
+  updated_at: string;
+  updated_by: string;
 }
 
 export type CattleType = 'cow' | 'buffalo';

@@ -3,6 +3,7 @@ import { Plus, Trash2, Calendar, User, Package, Edit2, X, ShoppingCart, Save } f
 import { motion, AnimatePresence } from 'motion/react';
 import { FeedType, FeedPurchase, FeedReduction, Customer } from '../types';
 import { useTranslation } from '../i18n';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface CattleFeedProps {
   customerId?: string;
@@ -13,6 +14,7 @@ interface CattleFeedProps {
 
 export default function CattleFeed({ customerId, vendorId, isVendor = false }: CattleFeedProps) {
   const { t } = useTranslation();
+  const { confirm, showAlert, dialog } = useAppDialog();
   const [activeTab, setActiveTab] = useState<'purchases' | 'reductions' | 'types'>('purchases');
   const [feedTypes, setFeedTypes] = useState<FeedType[]>([]);
   const [purchases, setPurchases] = useState<FeedPurchase[]>([]);
@@ -147,17 +149,23 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
   };
 
   const handleDeleteType = async (id: string) => {
-    if (!window.confirm(t('confirmDeleteFeedType'))) return;
+    if (!(await confirm({
+      title: t('deleteFeedType'),
+      message: t('confirmDeleteFeedType'),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      tone: 'danger',
+    }))) return;
     try {
       const response = await fetch(`/api/feed-types/${id}`, { method: 'DELETE' });
-      if (response.ok) {
-        fetchFeedTypes();
-      } else {
-        const data = await response.json();
-        alert(data.message || t('failedDeleteFeedType'));
-      }
-    } catch (err) {
-      alert(t('serverConnectionError'));
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || t('failedDeleteFeedType'));
+      fetchFeedTypes();
+    } catch (error) {
+      showAlert({
+        title: t('deleteFeedType'),
+        message: error instanceof Error ? error.message : t('serverConnectionError'),
+      });
     }
   };
 
@@ -218,14 +226,23 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
       ]);
       setEditingReductionCustomerId(null);
     } catch (err) {
-      alert(err instanceof Error ? err.message : t('errorSavingReduction'));
+      showAlert({
+        title: t('errorSavingReduction'),
+        message: err instanceof Error ? err.message : t('errorSavingReduction'),
+      });
     } finally {
       setSavingCustomerId(null);
     }
   };
 
   const deleteMonthlyReduction = async (id: string) => {
-    if (!window.confirm(t('confirmDeleteMonthlyReduction').replace('{month}', currentMonth))) return;
+    if (!(await confirm({
+      title: t('deleteMonthlyReduction'),
+      message: t('confirmDeleteMonthlyReduction').replace('{month}', currentMonth),
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      tone: 'danger',
+    }))) return;
     setDeletingReductionCustomerId(id);
     try {
       const response = await fetch(`/api/feed-reductions/${id}/${currentMonth}`, { method: 'DELETE' });
@@ -237,7 +254,10 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
       ));
       setEditingReductionCustomerId(null);
     } catch (err) {
-      alert(err instanceof Error ? err.message : t('errorDeletingMonthlyReduction'));
+      showAlert({
+        title: t('errorDeletingMonthlyReduction'),
+        message: err instanceof Error ? err.message : t('errorDeletingMonthlyReduction'),
+      });
     } finally {
       setDeletingReductionCustomerId(null);
     }
@@ -923,6 +943,7 @@ export default function CattleFeed({ customerId, vendorId, isVendor = false }: C
           </motion.div>
         </div>
       )}
+      {dialog}
     </div>
   );
 }

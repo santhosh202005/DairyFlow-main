@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Info, ShieldCheck, Zap, Heart, X, Mail, UserRound, Phone, Copy, MapPin, Building2 } from 'lucide-react';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface AboutProps {
   isVendor?: boolean;
@@ -10,11 +11,16 @@ interface AboutProps {
 
 export default function About({ isVendor = false, vendorName, vendorPhone, vendorAddress }: AboutProps) {
   const [showSupport, setShowSupport] = useState(false);
+  const { showAlert, dialog } = useAppDialog();
 
-  const handleCopyPhone = () => {
+  const handleCopyPhone = async () => {
     const phoneToCopy = vendorPhone || '+91 9042141951';
-    navigator.clipboard.writeText(phoneToCopy);
-    alert('Phone number copied to clipboard!');
+    try {
+      await navigator.clipboard.writeText(phoneToCopy);
+      showAlert({ title: 'Copied', message: 'Phone number copied to clipboard!' });
+    } catch {
+      showAlert({ title: 'Copy failed', message: 'Could not copy the phone number. Please copy it manually.' });
+    }
   };
 
   return (
@@ -197,6 +203,7 @@ export default function About({ isVendor = false, vendorName, vendorPhone, vendo
                     </button>
                   </div>
                 )}
+                {dialog}
               </div>
             </div>
           </div>

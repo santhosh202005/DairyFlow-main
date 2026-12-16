@@ -21,6 +21,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Cattle, CattleVaccination, Customer, CattleType, CattleStatus } from '../types';
 import { useTranslation } from '../i18n';
 import { normalizeSearchText } from '../utils/search';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface CattleManagementProps {
   customerId?: string;
@@ -43,6 +44,7 @@ export default function CattleManagement({
   isFarmer = false,
 }: CattleManagementProps) {
   const { t } = useTranslation();
+  const { confirm, showAlert, dialog } = useAppDialog();
 
   const [cattleList, setCattleList] = useState<Cattle[]>([]);
   const [vaccinations, setVaccinations] = useState<CattleVaccination[]>([]);
@@ -244,23 +246,28 @@ export default function CattleManagement({
 
   const handleDeleteCattle = async (id: string, name?: string) => {
     const label = name ? `"${name}"` : 'this cattle record';
-    if (!window.confirm(`Are you sure you want to delete ${label}? All its vaccination records will also be removed.`)) {
-      return;
-    }
+    if (!(await confirm({
+      title: 'Delete cattle record?',
+      message: `Are you sure you want to delete ${label}? All its vaccination records will also be removed.`,
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
+      tone: 'danger',
+    }))) return;
 
     try {
       const res = await fetch(`/api/cattle/${id}`, {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        fetchCattle();
-        fetchVaccinations();
-      } else {
-        alert('Failed to delete cattle record');
-      }
-    } catch {
-      alert('Error connecting to server');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Failed to delete cattle record');
+      fetchCattle();
+      fetchVaccinations();
+    } catch (error) {
+      showAlert({
+        title: 'Unable to delete cattle record',
+        message: error instanceof Error ? error.message : 'Error connecting to server',
+      });
     }
   };
 
@@ -268,7 +275,10 @@ export default function CattleManagement({
   const handleOpenLogVaccine = (cattle?: Cattle) => {
     const targetCattle = cattle || cattleList[0];
     if (!targetCattle) {
-      alert('Please add a cattle profile first before logging vaccination.');
+      showAlert({
+        title: 'Cattle profile required',
+        message: 'Please add a cattle profile first before logging vaccination.',
+      });
       return;
     }
     setActiveCattleForVaccine(targetCattle);
@@ -350,18 +360,27 @@ export default function CattleManagement({
   };
 
   const handleDeleteVaccine = async (id: string) => {
-    if (!window.confirm('Are you sure you want to delete this vaccination record?')) return;
+    if (!(await confirm({
+      title: 'Delete vaccination record?',
+      message: 'Are you sure you want to delete this vaccination record?',
+      confirmLabel: 'Delete',
+      cancelLabel: 'Cancel',
+      tone: 'danger',
+    }))) return;
     try {
       const res = await fetch(`/api/cattle-vaccinations/${id}`, {
         method: 'DELETE',
         headers: getAuthHeaders(),
       });
-      if (res.ok) {
-        fetchCattle();
-        fetchVaccinations();
-      }
-    } catch {
-      alert('Error connecting to server');
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Failed to delete vaccination record');
+      fetchCattle();
+      fetchVaccinations();
+    } catch (error) {
+      showAlert({
+        title: 'Unable to delete vaccination record',
+        message: error instanceof Error ? error.message : 'Error connecting to server',
+      });
     }
   };
 
@@ -1117,6 +1136,7 @@ export default function CattleManagement({
           </div>
         )}
       </AnimatePresence>
+      {dialog}
     </div>
   );
 }

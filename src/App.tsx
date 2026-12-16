@@ -104,7 +104,6 @@ export default function App() {
   const [settingsReturnView, setSettingsReturnView] = useState(false);
   const [isPageNavigationLoading, setIsPageNavigationLoading] = useState(false);
   const pageNavigationTimer = useRef<number | null>(null);
-  const mobileNavScrollRef = useRef<HTMLDivElement>(null);
   const [entryPrefill, setEntryPrefill] = useState<{
     shift?: 'AM' | 'PM';
     customerId?: string;
@@ -179,17 +178,6 @@ export default function App() {
 
   // Keep `useIsMobile` call unconditional to preserve hook order across renders
   const isMobile = useIsMobile();
-
-  useEffect(() => {
-    if (!isMobile || !mobileNavScrollRef.current) return;
-    const nav = mobileNavScrollRef.current;
-    const activeButton = nav.querySelector<HTMLButtonElement>(`[data-nav-id="${activeView}"]`);
-    if (!activeButton) return;
-    const navRect = nav.getBoundingClientRect();
-    const buttonRect = activeButton.getBoundingClientRect();
-    const left = nav.scrollLeft + buttonRect.left - navRect.left - (nav.clientWidth - buttonRect.width) / 2;
-    nav.scrollTo({ left, behavior: 'smooth' });
-  }, [activeView, isMobile]);
 
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isSplashFadingOut, setIsSplashFadingOut] = useState(false);
@@ -987,7 +975,7 @@ export default function App() {
                 </div>
               )}
               {activeView === 'my-reports' && authData.role === 'worker' && <WorkerReport workerId={authData.workerId} vendorId={authData.vendorId} workerName={authData.workerName} />}
-              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} isAdmin={authData.role === 'admin'} />}
+              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} />}
               {activeView === 'entries' && authData.role !== 'admin' && <MilkEntries customerId={authData.customerId} vendorId={authData.vendorId} workerId={authData.workerId} workerName={authData.workerName} isAdmin={false} isVendor={authData.role === 'vendor' || authData.role === 'worker'} isWorker={authData.role === 'worker'} defaultRate={authData.defaultRate} initialShift={entryPrefill.shift} initialCustomerId={entryPrefill.customerId} initialDate={entryPrefill.date} autoOpenModal={entryPrefill.autoOpen} onAutoOpenHandled={handleEntryPrefillHandled} />}
               {activeView === 'billing' && (
                 <Billing 
@@ -1049,8 +1037,11 @@ export default function App() {
 
       {/* Mobile Bottom Navigation */}
       {isMobile && (
-        <nav className="fixed bottom-0 left-0 right-0 z-[85] bg-white/98 backdrop-blur-xl border-t border-slate-100 shadow-[0_-4px_24px_rgba(0,0,0,0.08)] safe-area-inset-bottom">
-          <div ref={mobileNavScrollRef} className="flex items-stretch overflow-x-auto scrollbar-none">
+        <nav aria-label="Main navigation" className="fixed inset-x-0 bottom-0 z-[85] border-t border-slate-100 bg-white/98 shadow-[0_-4px_24px_rgba(0,0,0,0.08)] backdrop-blur-xl safe-area-inset-bottom">
+          <div
+            className="grid w-full items-stretch"
+            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+          >
             {navItems.map((item) => {
               const Icon = item.icon;
               const isActive = activeView === item.id;
@@ -1058,13 +1049,13 @@ export default function App() {
                 <button
                   key={item.id}
                   data-nav-id={item.id}
+                  aria-label={item.label}
+                  aria-current={isActive ? 'page' : undefined}
                   onClick={() => {
                     setSettingsReturnView(false);
                     navigateToView(item.id as View);
                   }}
-                  className={`flex-shrink-0 flex flex-col items-center justify-center transition-all relative touch-btn ${
-                    lang === 'ta' ? 'min-w-[76px] max-w-[96px] px-1.5 py-2' : 'min-w-[72px] px-2 py-2.5'
-                  } ${
+                  className={`relative flex min-w-0 flex-col items-center justify-center px-0.5 py-2 transition-all ${
                     isActive ? 'text-emerald-600' : 'text-slate-400'
                   }`}
                 >
@@ -1076,14 +1067,12 @@ export default function App() {
                     />
                   )}
                   <Icon
-                    size={isActive ? 22 : 20}
+                    size={isActive ? 21 : 18}
                     className="relative z-10 transition-all duration-200"
                     strokeWidth={isActive ? 2.5 : 2}
                   />
-                  <span className={`mobile-nav-label relative z-10 mt-1 text-center font-bold ${
-                    lang === 'ta' ? 'whitespace-normal break-words leading-tight' : 'leading-none whitespace-nowrap'
-                  } ${
-                    isActive ? 'text-[11px] text-emerald-600' : 'text-[10px] text-slate-400'
+                  <span className={`mobile-nav-label relative z-10 mt-1 min-h-5 max-w-full break-words px-0.5 text-center text-[9px] font-bold leading-tight ${
+                    isActive ? 'text-emerald-600' : 'text-slate-400'
                   }`}>{item.label}</span>
                 </button>
               );

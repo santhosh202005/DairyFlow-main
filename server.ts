@@ -8,6 +8,7 @@ import fs from "fs";
 import nodemailer from "nodemailer";
 import { createHash, randomBytes, randomUUID } from "crypto";
 import { calculateMonthlyAdvanceBalance } from "./src/utils/advanceBalance";
+import { calculateAdjustedBillAmount, calculateOutstandingBalance } from "./src/utils/billingAdjustments";
 
 
 const __filename = fileURLToPath(import.meta.url);
@@ -229,6 +230,34 @@ async function initDB() {
       note TEXT,
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS bill_adjustments (
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      period_start DATE NOT NULL,
+      period_end DATE NOT NULL,
+      other_charges REAL NOT NULL DEFAULT 0,
+      discount_adjustment REAL NOT NULL DEFAULT 0,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_by TEXT NOT NULL,
+      PRIMARY KEY (customer_id, period_start, period_end)
+    );
+
+    CREATE TABLE IF NOT EXISTS bill_adjustment_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE,
+      period_start DATE NOT NULL,
+      period_end DATE NOT NULL,
+      original_amount REAL NOT NULL,
+      previous_other_charges REAL NOT NULL,
+      previous_discount_adjustment REAL NOT NULL,
+      other_charges REAL NOT NULL,
+      discount_adjustment REAL NOT NULL,
+      final_bill_amount REAL NOT NULL,
+      updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_by TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_bill_adjustment_history_period
+      ON bill_adjustment_history(customer_id, period_start, period_end, updated_at DESC);
 
     CREATE TABLE IF NOT EXISTS cattle (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -4112,6 +4141,242 @@ async function startServer() {
     return true;
   };
 
+  const isValidBillingDate = (value: string) => {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+    const date = new Date(`${value}T00:00:00.000Z`);
+    return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+  };
+
+  const getAdjustmentPeriod = (req: any) => {
+    const month = String(req.params.month || "");
+    const cycle = String(req.query.cycle || "");
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month) ||
+        !["1-10", "11-20", "21-end", "full", "custom"].includes(cycle)) {
+      return null;
+    }
+
+    const customStart = typeof req.query.startDate === "string" ? req.query.startDate : "";
+    const customEnd = typeof req.query.endDate === "string" ? req.query.endDate : "";
+    if (cycle === "custom" && (!customStart || !customEnd)) return null;
+    const { startDate, endDate } = getDateRange(
+      month,
+      cycle,
+      cycle === "custom" ? customStart : undefined,
+      cycle === "custom" ? customEnd : undefined,
+    );
+    if (!isValidBillingDate(startDate) || !isValidBillingDate(endDate) || startDate > endDate) {
+      return null;
+    }
+    return { startDate, endDate, includeFeedReduction: shouldBillFeedReduction(cycle, startDate) };
+  };
+
+  const getBillAdjustmentAccess = async (req: any, customerId: string) => {
+    const customerResult = await db.execute({
+      sql: "SELECT id, vendor_id FROM customers WHERE id = ?",
+      args: [customerId],
+    });
+    const customer = customerResult.rows[0] as Record<string, unknown> | undefined;
+    if (!customer) return { error: { status: 404, message: "Customer not found" } };
+
+    const authorization = req.headers.authorization || "";
+    if (authorization === "Bearer admin-token") {
+      return {
+        customer,
+        updatedBy: String((process.env.ADMIN_USERNAME || "admin").trim()),
+      };
+    }
+
+    const vendorMatch = /^Bearer vendor-token-(\d+)$/.exec(authorization);
+    if (!vendorMatch) {
+      return { error: { status: 403, message: "Admin or vendor access is required" } };
+    }
+    const vendorResult = await db.execute({
+      sql: "SELECT id, name, username, status FROM vendors WHERE id = ?",
+      args: [vendorMatch[1]],
+    });
+    const vendor = vendorResult.rows[0] as Record<string, unknown> | undefined;
+    if (!vendor || String(vendor.status || "active").toLowerCase() !== "active") {
+      return { error: { status: 401, message: "Vendor account is not active" } };
+    }
+    if (String(customer.vendor_id || "") !== String(vendor.id)) {
+      return { error: { status: 403, message: "You are not authorized to adjust this customer's bill" } };
+    }
+    return {
+      customer,
+      updatedBy: String(vendor.username || vendor.name || "Vendor"),
+    };
+  };
+
+  app.get("/api/billing/:month/:customerId/adjustments", async (req, res) => {
+    try {
+      const period = getAdjustmentPeriod(req);
+      if (!period) {
+        return res.status(400).json({ success: false, message: "Invalid billing period" });
+      }
+      const access = await getBillAdjustmentAccess(req, req.params.customerId);
+      if ("error" in access) {
+        return res.status(access.error.status).json({ success: false, message: access.error.message });
+      }
+      const result = await db.execute({
+        sql: `SELECT id, original_amount, previous_other_charges, previous_discount_adjustment,
+                     other_charges, discount_adjustment, final_bill_amount, updated_at, updated_by
+              FROM bill_adjustment_history
+              WHERE customer_id = ? AND period_start = ? AND period_end = ?
+              ORDER BY id DESC`,
+        args: [req.params.customerId, period.startDate, period.endDate],
+      });
+      return res.json(result.rows);
+    } catch (error) {
+      console.error("[Billing] Failed to load adjustment history:", error);
+      return res.status(500).json({ success: false, message: "Unable to load adjustment history" });
+    }
+  });
+
+  app.put("/api/billing/:month/:customerId/adjustments", async (req, res) => {
+    try {
+      const period = getAdjustmentPeriod(req);
+      if (!period) {
+        return res.status(400).json({ success: false, message: "Invalid billing period" });
+      }
+      const access = await getBillAdjustmentAccess(req, req.params.customerId);
+      if ("error" in access) {
+        return res.status(access.error.status).json({ success: false, message: access.error.message });
+      }
+
+      const { other_charges: otherCharges, discount_adjustment: discountAdjustment } = req.body || {};
+      if (
+        typeof otherCharges !== "number" ||
+        typeof discountAdjustment !== "number" ||
+        !Number.isFinite(otherCharges) ||
+        !Number.isFinite(discountAdjustment) ||
+        otherCharges < 0 ||
+        discountAdjustment < 0 ||
+        !Number.isSafeInteger(Math.round(otherCharges * 100)) ||
+        !Number.isSafeInteger(Math.round(discountAdjustment * 100))
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Other charges and discount must be valid non-negative amounts",
+        });
+      }
+
+      const [milkResult, deductionResult, feedReductionResult, paymentResult] = await Promise.all([
+        db.execute({
+          sql: "SELECT COALESCE(SUM(amount), 0) AS total FROM milk_entries WHERE customer_id = ? AND date >= ? AND date <= ?",
+          args: [req.params.customerId, period.startDate, period.endDate],
+        }),
+        db.execute({
+          sql: "SELECT COALESCE(SUM(amount), 0) AS total FROM advances WHERE customer_id = ? AND date >= ? AND date <= ? AND type = 'deduction'",
+          args: [req.params.customerId, period.startDate, period.endDate],
+        }),
+        db.execute({
+          sql: `SELECT COALESCE(SUM(amount), 0) AS total FROM feed_reductions
+                WHERE customer_id = ? AND month >= ? AND month <= ? AND ? = 1`,
+          args: [
+            req.params.customerId,
+            period.startDate.slice(0, 7),
+            period.endDate.slice(0, 7),
+            period.includeFeedReduction ? 1 : 0,
+          ],
+        }),
+        db.execute({
+          sql: "SELECT COALESCE(SUM(amount), 0) AS total FROM payments WHERE recipient_type = 'customer' AND recipient_id = ? AND date >= ? AND date <= ?",
+          args: [req.params.customerId, period.startDate, period.endDate],
+        }),
+      ]);
+      const originalAmount = Math.max(
+        0,
+        roundCurrency(
+          Number(milkResult.rows[0]?.total || 0) -
+          Number(deductionResult.rows[0]?.total || 0) -
+          Number(feedReductionResult.rows[0]?.total || 0),
+        ),
+      );
+      const nextOtherCharges = roundCurrency(otherCharges);
+      const nextDiscountAdjustment = roundCurrency(discountAdjustment);
+      const finalBillAmount = calculateAdjustedBillAmount(
+        originalAmount,
+        nextOtherCharges,
+        nextDiscountAdjustment,
+      );
+      const amountPaid = Number(paymentResult.rows[0]?.total || 0);
+      const outstandingBalance = calculateOutstandingBalance(finalBillAmount, amountPaid);
+
+      const transaction = await db.transaction("write");
+      try {
+        const currentResult = await transaction.execute({
+          sql: `SELECT other_charges, discount_adjustment FROM bill_adjustments
+                WHERE customer_id = ? AND period_start = ? AND period_end = ?`,
+          args: [req.params.customerId, period.startDate, period.endDate],
+        });
+        const current = currentResult.rows[0] as Record<string, unknown> | undefined;
+        const previousOtherCharges = Number(current?.other_charges || 0);
+        const previousDiscountAdjustment = Number(current?.discount_adjustment || 0);
+        const changed = previousOtherCharges !== nextOtherCharges ||
+          previousDiscountAdjustment !== nextDiscountAdjustment;
+
+        if (changed) {
+          await transaction.execute({
+            sql: `INSERT INTO bill_adjustments
+                    (customer_id, period_start, period_end, other_charges, discount_adjustment, updated_at, updated_by)
+                  VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)
+                  ON CONFLICT(customer_id, period_start, period_end) DO UPDATE SET
+                    other_charges = excluded.other_charges,
+                    discount_adjustment = excluded.discount_adjustment,
+                    updated_at = CURRENT_TIMESTAMP,
+                    updated_by = excluded.updated_by`,
+            args: [
+              req.params.customerId,
+              period.startDate,
+              period.endDate,
+              nextOtherCharges,
+              nextDiscountAdjustment,
+              access.updatedBy,
+            ],
+          });
+          await transaction.execute({
+            sql: `INSERT INTO bill_adjustment_history
+                    (customer_id, period_start, period_end, original_amount, previous_other_charges,
+                     previous_discount_adjustment, other_charges, discount_adjustment,
+                     final_bill_amount, updated_at, updated_by)
+                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)`,
+            args: [
+              req.params.customerId,
+              period.startDate,
+              period.endDate,
+              originalAmount,
+              previousOtherCharges,
+              previousDiscountAdjustment,
+              nextOtherCharges,
+              nextDiscountAdjustment,
+              finalBillAmount,
+              access.updatedBy,
+            ],
+          });
+        }
+        await transaction.commit();
+      } catch (error) {
+        await transaction.rollback();
+        throw error;
+      } finally {
+        transaction.close();
+      }
+
+      return res.json({
+        success: true,
+        original_bill_amount: originalAmount,
+        other_charges: nextOtherCharges,
+        discount_adjustment: nextDiscountAdjustment,
+        final_payable: finalBillAmount,
+        amount_paid: amountPaid,
+        outstanding_balance: outstandingBalance,
+      });
+    } catch (error) {
+      console.error("[Billing] Failed to update bill adjustment:", error);
+      return res.status(500).json({ success: false, message: "Unable to update bill adjustment" });
+    }
+  });
+
   app.get("/api/billing/:month", async (req, res) => {
     const month = req.params.month;
     const { startDate, endDate } = getDateRange(
@@ -4149,13 +4414,22 @@ async function startServer() {
               COALESCE((SELECT SUM(amount) FROM advances WHERE customer_id = c.id AND date >= ? AND date <= ? AND type = 'deduction'), 0) as total_deduction,
               COALESCE((SELECT SUM(amount) FROM feed_purchases WHERE customer_id = c.id AND date >= ? AND date <= ?), 0) as total_feed,
               (COALESCE((SELECT SUM(amount) FROM advances WHERE customer_id = c.id AND type = 'advance'), 0) -
-               COALESCE((SELECT SUM(amount) FROM advances WHERE customer_id = c.id AND type = 'deduction'), 0)) as advance_balance
+               COALESCE((SELECT SUM(amount) FROM advances WHERE customer_id = c.id AND type = 'deduction'), 0)) as advance_balance,
+              COALESCE(ba.other_charges, 0) as other_charges,
+              COALESCE(ba.discount_adjustment, 0) as discount_adjustment,
+              COALESCE((SELECT SUM(amount) FROM payments p WHERE p.recipient_type = 'customer' AND p.recipient_id = c.id AND p.date >= ? AND p.date <= ?), 0) as amount_paid
             FROM customers c
-            LEFT JOIN milk_entries e ON c.id = e.customer_id AND e.date >= ? AND e.date <= ? ${worker_id ? "AND e.worker_id = ?" : ""}`;
-    const args: any[] = [startDate.slice(0, 7), endDate.slice(0, 7), includeFeedReduction ? 1 : 0, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate];
+            LEFT JOIN milk_entries e ON c.id = e.customer_id AND e.date >= ? AND e.date <= ? ${worker_id ? "AND e.worker_id = ?" : ""}
+            LEFT JOIN bill_adjustments ba ON ba.customer_id = c.id AND ba.period_start = ? AND ba.period_end = ?`;
+    const args: any[] = [
+      startDate.slice(0, 7), endDate.slice(0, 7), includeFeedReduction ? 1 : 0,
+      startDate, endDate, startDate, endDate, startDate, endDate,
+      startDate, endDate, startDate, endDate,
+    ];
     if (worker_id) {
       args.push(worker_id);
     }
+    args.push(startDate, endDate);
     if (vendor_id) {
       sql += " WHERE c.vendor_id = ?";
       args.push(vendor_id);
@@ -4167,9 +4441,22 @@ async function startServer() {
       const net_cattle_feed = Math.max(0, b.total_feed - b.cattle_feed_reduction);
       return {
         ...b,
+        original_bill_amount: Math.max(0, roundCurrency(Number(b.total_amount) - Number(b.total_deduction) - Number(b.cattle_feed_reduction))),
         net_cattle_feed,
         remaining_feed_balance: net_cattle_feed, // Formula: Net Cattle Feed - Amount Already Reduced (0)
-        final_payable: Math.max(0, b.total_amount - b.total_deduction - b.cattle_feed_reduction),
+        final_payable: calculateAdjustedBillAmount(
+          Math.max(0, Number(b.total_amount) - Number(b.total_deduction) - Number(b.cattle_feed_reduction)),
+          Number(b.other_charges),
+          Number(b.discount_adjustment),
+        ),
+        outstanding_balance: calculateOutstandingBalance(
+          calculateAdjustedBillAmount(
+            Math.max(0, Number(b.total_amount) - Number(b.total_deduction) - Number(b.cattle_feed_reduction)),
+            Number(b.other_charges),
+            Number(b.discount_adjustment),
+          ),
+          Number(b.amount_paid),
+        ),
       };
     });
     res.json(processedBilling);
@@ -4206,7 +4493,7 @@ async function startServer() {
       : "SELECT date, shift, liters, fat, snf, rate, amount FROM milk_entries WHERE customer_id = ? AND date >= ? AND date <= ? ORDER BY date ASC, shift ASC";
     const milkArgs = worker_id ? [customerId, startDate, endDate, worker_id] : [customerId, startDate, endDate];
 
-    const [milkR, advR, feedR, feedReductionR, advanceSummaryR, payR] = await Promise.all([
+    const [milkR, advR, feedR, feedReductionR, advanceSummaryR, payR, adjustmentR] = await Promise.all([
       db.execute({ sql: milkSql, args: milkArgs }),
       db.execute({ sql: "SELECT id, date, amount, type FROM advances WHERE customer_id = ? AND date >= ? AND date <= ? ORDER BY date ASC", args: [customerId, startDate, endDate] }),
       db.execute({ sql: "SELECT p.id, p.date, p.quantity, p.unit_price, p.amount, t.name as feed_name FROM feed_purchases p JOIN feed_types t ON p.feed_type_id = t.id WHERE p.customer_id = ? AND p.date >= ? AND p.date <= ? ORDER BY p.date ASC", args: [customerId, startDate, endDate] }),
@@ -4230,6 +4517,12 @@ async function startServer() {
         args: [monthStart, monthStart, monthEnd, monthStart, monthEnd, customerId],
       }),
       db.execute({ sql: "SELECT * FROM payments WHERE recipient_type = 'customer' AND recipient_id = ? AND date >= ? AND date <= ? ORDER BY date DESC", args: [customerId, startDate, endDate] }),
+      db.execute({
+        sql: `SELECT other_charges, discount_adjustment, updated_at, updated_by
+              FROM bill_adjustments
+              WHERE customer_id = ? AND period_start = ? AND period_end = ?`,
+        args: [customerId, startDate, endDate],
+      }),
     ]);
     const advanceSummaryRow = (advanceSummaryR.rows[0] || {}) as Record<string, unknown>;
     const monthlyAdvanceBalance = calculateMonthlyAdvanceBalance(
@@ -4237,6 +4530,25 @@ async function startServer() {
       advanceSummaryRow.current_cash_advances,
       advanceSummaryRow.current_month_adjustments
     );
+    const currentAdjustment = (adjustmentR.rows[0] || {}) as Record<string, unknown>;
+    const originalBillAmount = Math.max(
+      0,
+      roundCurrency(
+        (milkR.rows as any[]).reduce((sum, entry) => sum + Number(entry.amount || 0), 0) -
+        (advR.rows as any[])
+          .filter((advance) => advance.type === "deduction")
+          .reduce((sum, advance) => sum + Number(advance.amount || 0), 0) -
+        (feedReductionR.rows as any[]).reduce((sum, reduction) => sum + Number(reduction.amount || 0), 0),
+      ),
+    );
+    const otherCharges = Number(currentAdjustment.other_charges || 0);
+    const discountAdjustment = Number(currentAdjustment.discount_adjustment || 0);
+    const finalPayable = calculateAdjustedBillAmount(
+      originalBillAmount,
+      otherCharges,
+      discountAdjustment,
+    );
+    const amountPaid = (payR.rows as any[]).reduce((sum, payment) => sum + Number(payment.amount || 0), 0);
 
     res.json({
       customer: custR.rows[0],
@@ -4252,6 +4564,14 @@ async function startServer() {
       currentMonthAdvanceAdjustments: monthlyAdvanceBalance.currentMonthAdjustments,
       totalCashAdvances: monthlyAdvanceBalance.currentCashAdvances,
       advanceBalance: monthlyAdvanceBalance.closingBalance,
+      original_bill_amount: originalBillAmount,
+      other_charges: otherCharges,
+      discount_adjustment: discountAdjustment,
+      final_payable: finalPayable,
+      amount_paid: amountPaid,
+      outstanding_balance: calculateOutstandingBalance(finalPayable, amountPaid),
+      adjustment_updated_at: currentAdjustment.updated_at || null,
+      adjustment_updated_by: currentAdjustment.updated_by || null,
     });
   });
 

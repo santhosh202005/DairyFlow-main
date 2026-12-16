@@ -5,6 +5,7 @@ import { Worker, WorkerSalarySummary } from '../types';
 import { useTranslation } from '../i18n';
 import { TableRowSkeleton } from './Skeleton';
 import { normalizeSearchText } from '../utils/search';
+import { useAppDialog } from '../hooks/useAppDialog';
 
 interface WorkerManagementProps {
   vendorId?: string;
@@ -18,6 +19,7 @@ type TabType = 'workers' | 'salary';
 
 export default function WorkerManagement({ vendorId }: WorkerManagementProps) {
   const { t, lang } = useTranslation();
+  const { confirm, showAlert, dialog } = useAppDialog();
   const now = new Date();
   const [activeTab, setActiveTab] = useState<TabType>('workers');
   const [workers, setWorkers] = useState<Worker[]>([]);
@@ -136,11 +138,25 @@ export default function WorkerManagement({ vendorId }: WorkerManagementProps) {
   };
 
   const handleDelete = async (id: string) => {
-    if (!confirm('Delete this worker?')) return;
+    if (!(await confirm({
+      title: 'Delete worker?',
+      message: 'Delete this worker?',
+      confirmLabel: t('delete'),
+      cancelLabel: t('cancel'),
+      tone: 'danger',
+    }))) return;
     try {
       const res = await fetch(`/api/workers/${id}`, { method: 'DELETE' });
-      if (res.ok) { fetchWorkers(); fetchSalary(); }
-    } catch (err) { console.error(err); }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.message || 'Failed to delete worker.');
+      fetchWorkers();
+      fetchSalary();
+    } catch (error) {
+      showAlert({
+        title: 'Unable to delete worker',
+        message: error instanceof Error ? error.message : 'Please check your connection and try again.',
+      });
+    }
   };
 
   const openEdit = (worker: Worker) => {
@@ -786,6 +802,7 @@ export default function WorkerManagement({ vendorId }: WorkerManagementProps) {
           </>
         )}
       </AnimatePresence>
+      {dialog}
     </div>
   );
 }
