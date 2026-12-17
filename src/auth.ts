@@ -194,6 +194,14 @@ export function clearAuth() {
   localStorage.removeItem(KEYS.profilePicture);
 }
 
+export function getAdminAuthHeaders(): { Authorization: string } {
+  const auth = loadStoredAuth();
+  if (!auth || auth.role !== 'admin') {
+    throw new Error('Your admin session is unavailable. Please sign in again.');
+  }
+  return { Authorization: `Bearer ${auth.token}` };
+}
+
 export function getStoredLanguage(): string | null {
   return localStorage.getItem(KEYS.language);
 }

@@ -5,7 +5,8 @@ import {
   Edit2, Store, Phone, MapPin, Mail, User, AlertTriangle,
   Search, RefreshCw
 } from "lucide-react";
-import { apiFetch } from "../api";
+import { apiFetch, ApiError } from "../api";
+import { getAdminAuthHeaders } from "../auth";
 import { normalizeSearchText } from "../utils/search";
 
 export interface VendorRequest {
@@ -44,16 +45,26 @@ export default function VendorRequests() {
   const [rejectNote, setRejectNote] = useState("");
   const [actionLoading, setActionLoading] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [requestLoadError, setRequestLoadError] = useState("");
+
+  const getRequestErrorMessage = (error: unknown, fallback: string) => {
+    if (error instanceof ApiError && error.status === 401) {
+      return "Your admin session is no longer valid. Please sign in again.";
+    }
+    return error instanceof Error ? error.message : String(error || fallback);
+  };
 
   const fetchRequests = async () => {
     setLoading(true);
+    setRequestLoadError("");
     try {
       const data = await apiFetch<{ requests: VendorRequest[] }>("/api/admin/vendor-requests", {
-        headers: { Authorization: "Bearer admin-token" },
+        headers: getAdminAuthHeaders(),
       });
       setRequests(data.requests || []);
     } catch (e) {
       console.error("Failed to fetch vendor requests", e);
+      setRequestLoadError(getRequestErrorMessage(e, "Failed to load vendor requests."));
     } finally {
       setLoading(false);
     }
@@ -69,7 +80,7 @@ export default function VendorRequests() {
   };
 
   const handleApprove = async () => {
-    if (!approveRequest) return;
+    if (!approveRequest || actionLoading) return;
     setActionLoading(true);
     try {
       const res = await apiFetch<{
@@ -78,7 +89,7 @@ export default function VendorRequests() {
         message: string;
       }>(`/api/admin/vendor-requests/${approveRequest.id}/approve`, {
         method: "PUT",
-        headers: { Authorization: "Bearer admin-token" },
+        headers: getAdminAuthHeaders(),
       }, { retries: 0 });
       showMsg(
         res.emailStatus === "sent" ? "success" : "error",
@@ -86,8 +97,8 @@ export default function VendorRequests() {
       );
       setApproveRequest(null);
       fetchRequests();
-    } catch (err: any) {
-      showMsg("error", err?.message || "Failed to approve request.");
+    } catch (err) {
+      showMsg("error", getRequestErrorMessage(err, "Failed to approve request."));
     } finally {
       setActionLoading(false);
     }
@@ -95,6 +106,7 @@ export default function VendorRequests() {
 
 
   const handleResendEmail = async (request: VendorRequest) => {
+    if (actionLoading) return;
     setActionLoading(true);
     try {
       const res = await apiFetch<{
@@ -103,14 +115,14 @@ export default function VendorRequests() {
         message: string;
       }>(`/api/admin/vendor-requests/${request.id}/resend-email`, {
         method: "PUT",
-        headers: { Authorization: "******" },
-      }, { retries: 0 });
+        headers: getAdminAuthHeaders(),
+      }, { retries: 0, timeoutMs: 50_000 });
       showMsg(
-        res.emailStatus === "sent" ? "success" : "error",
+        res.success && res.emailStatus === "sent" ? "success" : "error",
         res.message || "Approval email could not be sent."
       );
-    } catch (err: any) {
-      const errorMessage = String(err?.message || err);
+    } catch (err) {
+      const errorMessage = getRequestErrorMessage(err, "Failed to resend the approval email.");
       showMsg(
         "error",
         errorMessage.includes("Cannot PUT /api/admin/vendor-requests/") &&
@@ -124,20 +136,20 @@ export default function VendorRequests() {
   };
 
   const handleReject = async () => {
-    if (!rejectRequest) return;
+    if (!rejectRequest || actionLoading) return;
     setActionLoading(true);
     try {
       await apiFetch(`/api/admin/vendor-requests/${rejectRequest.id}/reject`, {
         method: "PUT",
-        headers: { Authorization: "Bearer admin-token", "Content-Type": "application/json" },
+        headers: { ...getAdminAuthHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify({ admin_note: rejectNote }),
       });
       showMsg("success", `Request from ${rejectRequest.vendor_name} rejected.`);
       setRejectRequest(null);
       setRejectNote("");
       fetchRequests();
-    } catch (err: any) {
-      showMsg("error", err?.message || "Failed to reject request.");
+    } catch (err) {
+      showMsg("error", getRequestErrorMessage(err, "Failed to reject request."));
     } finally {
       setActionLoading(false);
     }
@@ -145,19 +157,19 @@ export default function VendorRequests() {
 
   const handleEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editRequest) return;
+    if (!editRequest || actionLoading) return;
     setActionLoading(true);
     try {
       await apiFetch(`/api/admin/vendor-requests/${editRequest.id}`, {
         method: "PUT",
-        headers: { Authorization: "Bearer admin-token", "Content-Type": "application/json" },
+        headers: { ...getAdminAuthHeaders(), "Content-Type": "application/json" },
         body: JSON.stringify(editForm),
       });
       showMsg("success", "Vendor request information updated successfully.");
       setEditRequest(null);
       fetchRequests();
-    } catch (err: any) {
-      showMsg("error", err?.message || "Failed to update request.");
+    } catch (err) {
+      showMsg("error", getRequestErrorMessage(err, "Failed to update request."));
     } finally {
       setActionLoading(false);
     }
@@ -211,6 +223,7 @@ export default function VendorRequests() {
             initial={{ opacity: 0, y: -12 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -12 }}
+            role={actionMsg.type === "error" ? "alert" : "status"}
             className={`fixed top-6 left-1/2 -translate-x-1/2 z-[200] px-6 py-3 rounded-2xl shadow-xl text-sm font-semibold flex items-center gap-2 ${
               actionMsg.type === "success" ? "bg-emerald-600 text-white" : "bg-rose-600 text-white"
             }`}
@@ -305,6 +318,17 @@ export default function VendorRequests() {
         <div className="flex items-center justify-center py-20">
           <div className="w-8 h-8 border-4 border-emerald-200 border-t-emerald-600 rounded-full animate-spin" />
         </div>
+      ) : requestLoadError && requests.length === 0 ? (
+        <div role="alert" className="flex flex-col items-center gap-3 rounded-2xl border border-rose-200 bg-rose-50 p-6 text-center text-sm text-rose-800">
+          <p>{requestLoadError}</p>
+          <button
+            type="button"
+            onClick={() => void fetchRequests()}
+            className="rounded-lg bg-white px-4 py-2 font-semibold text-rose-700 shadow-sm"
+          >
+            Retry
+          </button>
+        </div>
       ) : filtered.length === 0 ? (
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-center py-20 bg-white rounded-2xl border border-slate-100">
           <div className="w-16 h-16 bg-slate-100 rounded-2xl flex items-center justify-center mx-auto mb-4">
@@ -316,6 +340,11 @@ export default function VendorRequests() {
         </motion.div>
       ) : (
         <div className="space-y-3">
+          {requestLoadError && (
+            <p role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+              Could not refresh vendor requests. Showing the last loaded data. {requestLoadError}
+            </p>
+          )}
           <AnimatePresence>
             {filtered.map((req, idx) => {
               const cfg = STATUS_CONFIG[req.status];

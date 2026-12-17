@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Lock, User, LogIn, AlertCircle, Phone, ArrowRight, KeyRound, Eye, EyeOff, Store, CheckCircle2, Mail, MapPin, Send, ClipboardList } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useTranslation } from '../i18n';
+import { apiFetch } from '../api';
 
 
 interface LoginProps {
@@ -123,24 +124,24 @@ export default function Login({ onLogin }: LoginProps) {
 
   const handleVendorRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLoading) return;
     setIsLoading(true);
     setError('');
     setMessage('');
     try {
-      const response = await fetch('/api/vendor-requests', {
+      const data = await apiFetch<{ success: boolean; message?: string }>('/api/vendor-requests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(vrForm),
-      });
-      const data = await response.json();
-      if (response.ok && data.success) {
+      }, { retries: 0, timeoutMs: 25_000 });
+      if (data.success) {
         setVrSuccess(true);
         setMessage(data.message || 'Your vendor access request has been submitted!');
       } else {
         setError(data.message || 'Failed to submit request. Please try again.');
       }
     } catch (err) {
-      setError(`Something went wrong: ${err instanceof Error ? err.message : String(err)}`);
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
       setIsLoading(false);
     }
@@ -491,7 +492,7 @@ export default function Login({ onLogin }: LoginProps) {
                   <ClipboardList size={20} className="text-emerald-600 shrink-0" />
                   <div>
                     <p className="font-bold text-slate-800 text-sm">Request Vendor Access</p>
-                    <p className="text-xs text-slate-500">Fill in your details — admin will review and notify you via email</p>
+                    <p className="text-xs text-slate-500">Fill in your details — the admin will review your request</p>
                   </div>
                 </div>
 
@@ -501,7 +502,7 @@ export default function Login({ onLogin }: LoginProps) {
                       <CheckCircle2 size={32} className="text-emerald-600" />
                     </div>
                     <p className="text-emerald-700 font-bold">Request Submitted!</p>
-                    <p className="text-slate-500 text-sm">The admin will review your request and send an approval email to <strong>{vrForm.email}</strong>.</p>
+                    <p className="text-slate-500 text-sm">The admin will review your request. Contact the admin if you need an update.</p>
                     <button onClick={clearVendorRequest} className="text-sm text-emerald-600 hover:text-emerald-700 font-semibold underline underline-offset-2">
                       ← Back to Login
                     </button>

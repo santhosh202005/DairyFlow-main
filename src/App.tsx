@@ -364,8 +364,7 @@ export default function App() {
                 Authorization: `Bearer ${sessionToken}`,
               },
             },
-            // Keep apiFetch retries, but hard-timeout the whole flow below.
-            { retries: 6, delayMs: 1000 }
+            { retries: 0, timeoutMs: 8_000 }
           );
 
           if (data?.success) {
@@ -421,7 +420,7 @@ export default function App() {
         await withHardTimeout(
           (async () => {
             console.log('[Auth] Checking backend health...');
-            await apiFetch('/api/health', { method: 'GET' }, { retries: 6, delayMs: 1500 });
+            await apiFetch('/api/health', { method: 'GET' }, { retries: 0, timeoutMs: 8_000 });
             if (loginGeneration.current !== verificationGeneration) return;
             console.log('[Auth] Backend health OK. Verifying session...');
             const sessionStatus = await verifySession(token);
@@ -556,7 +555,7 @@ export default function App() {
             Authorization: `Bearer ${token}`,
           },
         },
-        { retries: 6, delayMs: 1200 }
+        { retries: 1, timeoutMs: 15_000 }
       );
 
       if (me?.success) {

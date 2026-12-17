@@ -1,5 +1,5 @@
 // Bump this value to force clients to update cached assets
-const CACHE_NAME = 'dairyflow-v3';
+const CACHE_NAME = 'dairyflow-v4';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

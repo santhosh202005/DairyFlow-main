@@ -25,6 +25,12 @@ services:
         sync: false
       - key: EMAIL_PASS
         sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_APP_PASSWORD
+        sync: false
+      - key: SMTP_FROM
+        sync: false
       - key: ADMIN_EMAIL
         sync: false
     disk:

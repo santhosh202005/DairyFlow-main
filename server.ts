@@ -841,18 +841,24 @@ async function startServer() {
 
   // Helper: create nodemailer transporter
   const createEmailTransporter = () => {
-    const user = (process.env.EMAIL_USER || "").trim();
-    const rawPass = (process.env.EMAIL_PASS || "").trim();
+    const user = (process.env.SMTP_USER || process.env.EMAIL_USER || "").trim();
+    const rawPass = (process.env.SMTP_APP_PASSWORD || process.env.EMAIL_PASS || "").trim();
     const pass = rawPass.replace(/\s+/g, ""); // strip any spaces in app password
     if (!user || !pass || user.includes("your_") || pass.includes("your_")) {
-      console.warn("[Email] EMAIL_USER or EMAIL_PASS is missing or still has a placeholder value.");
+      console.warn("[Email] SMTP credentials are missing or still have a placeholder value.");
       return null;
     }
     return nodemailer.createTransport({
       service: "gmail",
       auth: { user, pass },
+      connectionTimeout: 10_000,
+      greetingTimeout: 10_000,
+      socketTimeout: 20_000,
     });
   };
+
+  const getEmailFrom = (user: string) =>
+    (process.env.SMTP_FROM || "").trim() || `"DairyFlow" <${user}>`;
 
   const sendMailWithRetry = async (transporter: any, mailOptions: any, maxRetries = 2) => {
     let lastErr: any = null;
@@ -884,11 +890,11 @@ async function startServer() {
     if (!transporter) {
       return {
         status: "not_configured" as const,
-        message: "Vendor account is active, but email was not sent. Configure EMAIL_USER and EMAIL_PASS on the server.",
+        message: "Vendor account is active, but email was not sent. Configure SMTP_USER and SMTP_APP_PASSWORD on the server.",
       };
     }
 
-    const senderUser = (process.env.EMAIL_USER || "").trim();
+    const senderUser = (process.env.SMTP_USER || process.env.EMAIL_USER || "").trim();
     const vendorName = escapeEmailHtml(request.vendor_name);
     const username = escapeEmailHtml(request.requested_username);
     const credentialsHtml = password
@@ -906,7 +912,7 @@ async function startServer() {
 
     try {
       const info = await sendMailWithRetry(transporter, {
-        from: `"DairyFlow" <${senderUser}>`,
+        from: getEmailFrom(senderUser),
         to: request.email,
         subject: "Your DairyFlow Vendor Account is Approved",
         text: `Dear ${request.vendor_name},\n\nYour DairyFlow vendor account is approved.\n\n${credentialsText}\n\nBest regards,\nDairyFlow Team`,
@@ -951,7 +957,7 @@ async function startServer() {
         command: error?.command || null,
       });
       const message = error?.code === "EAUTH"
-        ? "Vendor account is active, but Gmail rejected the SMTP credentials. Check EMAIL_USER and the Google App Password in server settings."
+        ? "Vendor account is active, but Gmail rejected the SMTP credentials. Check SMTP_USER and SMTP_APP_PASSWORD in server settings."
         : error?.code === "ERECIPIENT" || error?.code === "EENVELOPE"
           ? "Vendor account is active, but the mail server rejected the destination email address. Verify the vendor email."
           : "Vendor account is active, but the email could not be accepted by the mail server. Check server email settings and try again.";
@@ -984,14 +990,14 @@ async function startServer() {
       });
 
       const requestDate = new Date().toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" });
-      const adminEmail = (process.env.ADMIN_EMAIL || process.env.EMAIL_USER || "").trim();
-      const senderUser = (process.env.EMAIL_USER || "").trim();
+      const senderUser = (process.env.SMTP_USER || process.env.EMAIL_USER || "").trim();
+      const adminEmail = (process.env.ADMIN_EMAIL || senderUser).trim();
 
       try {
         const transporter = createEmailTransporter();
         if (transporter && adminEmail) {
-          await sendMailWithRetry(transporter, {
-            from: `"DairyFlow" <${senderUser}>`,
+          void sendMailWithRetry(transporter, {
+            from: getEmailFrom(senderUser),
             to: adminEmail,
             subject: "🔔 New Vendor Request – Approval Required",
             html: `
@@ -1004,11 +1010,11 @@ async function startServer() {
                   <p style="color: #374151; line-height: 1.6; margin-top: 0;">A new vendor has requested to join DairyFlow.</p>
 
                   <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin: 20px 0;">
-                    <p style="margin: 6px 0; color: #111827;"><strong>Vendor Name:</strong> ${vendor_name.trim()}</p>
-                    <p style="margin: 6px 0; color: #111827;"><strong>Owner:</strong> ${vendor_name.trim()}</p>
-                    <p style="margin: 6px 0; color: #111827;"><strong>Email:</strong> ${email.trim()}</p>
-                    <p style="margin: 6px 0; color: #111827;"><strong>Phone:</strong> ${phone?.trim() || "Not provided"}</p>
-                    <p style="margin: 6px 0; color: #111827;"><strong>Request Date:</strong> ${requestDate}</p>
+                    <p style="margin: 6px 0; color: #111827;"><strong>Vendor Name:</strong> ${escapeEmailHtml(vendor_name.trim())}</p>
+                    <p style="margin: 6px 0; color: #111827;"><strong>Owner:</strong> ${escapeEmailHtml(vendor_name.trim())}</p>
+                    <p style="margin: 6px 0; color: #111827;"><strong>Email:</strong> ${escapeEmailHtml(email.trim())}</p>
+                    <p style="margin: 6px 0; color: #111827;"><strong>Phone:</strong> ${escapeEmailHtml(phone?.trim() || "Not provided")}</p>
+                    <p style="margin: 6px 0; color: #111827;"><strong>Request Date:</strong> ${escapeEmailHtml(requestDate)}</p>
                   </div>
 
                   <p style="color: #111827; font-size: 18px; font-weight: bold; margin: 16px 0 8px 0;">Status: Pending Approval</p>
@@ -1018,17 +1024,25 @@ async function startServer() {
                 </div>
               </div>
             `,
+          }).then(() => {
+            console.log("[VendorRequest] Admin notification accepted by mail server.");
+          }).catch((emailErr: any) => {
+            console.error("[VendorRequest] Admin notification email error:", {
+              code: emailErr?.code || "UNKNOWN",
+              responseCode: emailErr?.responseCode || null,
+            });
           });
-          console.log(`[VendorRequest] Admin notification sent to: ${adminEmail}`);
         } else {
           console.warn("[VendorRequest] No admin email configured. Skipping vendor request notification.");
         }
       } catch (emailErr) {
-        console.error("[VendorRequest] Admin notification email error:", emailErr);
+        console.error("[VendorRequest] Admin notification email setup failed:", {
+          code: (emailErr as any)?.code || "UNKNOWN",
+        });
       }
 
       console.log(`[VendorRequest] New request submitted by: ${email.trim()}`);
-      return res.json({ success: true, message: "Your vendor access request has been submitted! The admin will review and notify you via email." });
+      return res.json({ success: true, message: "Your vendor access request has been submitted. The admin will review it." });
     } catch (err) {
       console.error("[VendorRequest] Submit error:", err);
       return res.status(500).json({ success: false, message: "Internal server error. Please try again." });
@@ -1400,9 +1414,9 @@ async function startServer() {
       try {
         const transporter = createEmailTransporter();
         if (transporter) {
-          const senderUser = (process.env.EMAIL_USER || "").trim();
+          const senderUser = (process.env.SMTP_USER || process.env.EMAIL_USER || "").trim();
           await sendMailWithRetry(transporter, {
-            from: `"DairyFlow" <${senderUser}>`,
+            from: getEmailFrom(senderUser),
             to: request.email,
             subject: "DairyFlow — Vendor Access Request Update",
             html: `

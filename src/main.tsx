@@ -13,18 +13,18 @@ const getApiBaseUrl = () => {
 
   if (typeof window === 'undefined') return 'https://dairyflow-main.onrender.com';
 
-  const isNativeApp = !!(window as any).Capacitor
-    || window.location.protocol === 'capacitor:'
-    || window.location.protocol === 'file:';
-  const isLocalDevHost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+  const isNativeApp = !!(window as any).Capacitor || window.location.protocol === 'capacitor:' || window.location.protocol === 'file:';
+  const isLocalDevHost = window.location.protocol === 'http:'
+    && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
   if (isLocalDevHost && !isNativeApp) return 'http://localhost:3000';
   return 'https://dairyflow-main.onrender.com';
 };
 
 const API_BASE_URL = getApiBaseUrl();
+const API_TIMEOUT_MS = 60_000;
 const originalFetch = window.fetch;
-window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
+window.fetch = async function (input: RequestInfo | URL, init?: RequestInit) {
   let url = typeof input === 'string' ? input : input instanceof URL ? input.href : (input as Request).url;
 
   const isLocalApi = url.startsWith('/api/') ||
@@ -37,26 +37,51 @@ window.fetch = function (input: RequestInfo | URL, init?: RequestInit) {
     url = `${API_BASE_URL}${path}`;
   }
 
+  let requestInput: RequestInfo | URL = input;
   if (typeof input !== 'string' && !(input instanceof URL)) {
-    input = new Request(url, input);
+    requestInput = new Request(url, input);
   } else {
-    input = url;
+    requestInput = url;
   }
 
   const isApiRequest = url.includes('/api/');
-  return originalFetch(input, init)
-    .then((response) => {
-      if (isApiRequest && response.ok) {
-        window.dispatchEvent(new Event('dairyflow:backend-restored'));
-      }
-      return response;
-    })
-    .catch((error) => {
-      if (isApiRequest) {
-        window.dispatchEvent(new Event('dairyflow:backend-unreachable'));
-      }
-      throw error;
-    });
+  if (!isApiRequest) return originalFetch(requestInput, init);
+
+  const callerSignal = init?.signal ?? (requestInput instanceof Request ? requestInput.signal : undefined);
+  const method = (init?.method || (requestInput instanceof Request ? requestInput.method : 'GET')).toUpperCase();
+  const isReadOnlyRequest = ['GET', 'HEAD', 'OPTIONS'].includes(method);
+  const controller = new AbortController();
+  let timedOut = false;
+  const abortFromCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) controller.abort(callerSignal.reason);
+  else callerSignal?.addEventListener('abort', abortFromCaller, { once: true });
+
+  const timeout = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, API_TIMEOUT_MS);
+
+  try {
+    const response = await originalFetch(requestInput, { ...init, signal: controller.signal });
+    if (response.ok) {
+      window.dispatchEvent(new Event('dairyflow:backend-restored'));
+    } else if (response.status >= 500) {
+      window.dispatchEvent(new Event('dairyflow:backend-unreachable'));
+    }
+    return response;
+  } catch (error) {
+    window.dispatchEvent(new Event('dairyflow:backend-unreachable'));
+    if (timedOut) {
+      const message = isReadOnlyRequest
+        ? 'The DairyFlow server did not respond within 60 seconds. Check your connection and try again.'
+        : 'The request timed out before the server confirmed the result. The operation may have completed; verify its status before retrying.';
+      throw new DOMException(message, 'TimeoutError');
+    }
+    throw error;
+  } finally {
+    window.clearTimeout(timeout);
+    callerSignal?.removeEventListener('abort', abortFromCaller);
+  }
 };
 
 createRoot(document.getElementById('root')!).render(
@@ -68,27 +93,14 @@ createRoot(document.getElementById('root')!).render(
 );
 
 // ── Register Service Worker (PWA) ─────────────────────────────────────────────
-// Cache-busting: bump SW_VERSION on every deploy so stale old bundles don't stick.
 const SW_VERSION = 'v4';
+const isNativeApp = !!(window as any).Capacitor
+  || window.location.protocol === 'capacitor:'
+  || window.location.protocol === 'file:';
 
-if ('serviceWorker' in navigator) {
-  window.addEventListener('load', async () => {
-    try {
-      // Force unregister all service workers
-      const regs = await navigator.serviceWorker.getRegistrations();
-      for (const r of regs) {
-        await r.unregister();
-        console.log('[PWA] Unregistered old service worker:', r.scope);
-      }
-      
-      // Clear all caches to release browser from cached assets
-      if ('caches' in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map(k => caches.delete(k)));
-        console.log('[PWA] Cleared all browser caches');
-      }
-    } catch (err) {
-      console.warn('[PWA] Cache clearing failed:', err);
-    }
+if ('serviceWorker' in navigator && !isNativeApp) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register(`/sw.js?${SW_VERSION}`, { updateViaCache: 'none' })
+      .catch((error) => console.warn('[PWA] Service worker registration failed:', error));
   });
 }

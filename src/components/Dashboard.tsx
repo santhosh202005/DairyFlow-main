@@ -433,7 +433,7 @@ export default function Dashboard({ customerId, vendorId, workerId, onNavigate, 
     else if (workerId) url = `/api/stats?workerId=${workerId}`;
     setIsLoading(true);
     setError('');
-    apiFetch<Stats>(url, { headers: { Authorization: `Bearer ${storedAuth.token}` } }, { retries: 3, delayMs: 1000 })
+    apiFetch<Stats>(url, { headers: { Authorization: `Bearer ${storedAuth.token}` } }, { retries: 1, delayMs: 500 })
       .then(data => {
         if (!isActive) return;
         console.log('[Dashboard] Stats loaded successfully.');

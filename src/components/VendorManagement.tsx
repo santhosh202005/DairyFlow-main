@@ -2,9 +2,10 @@ import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   Store, Users, Milk, Plus, Edit2, Trash2, X, Eye, EyeOff, Mail,
-  Phone, MapPin, TrendingUp, ChevronDown, AlertTriangle, Search, ShieldCheck, ClipboardList
+  Phone, MapPin, TrendingUp, ChevronDown, AlertTriangle, Search, ShieldCheck, ClipboardList, RefreshCw
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiFetch, ApiError } from '../api';
+import { getAdminAuthHeaders } from '../auth';
 import { normalizeSearchText } from '../utils/search';
 import { CardGridSkeleton } from './Skeleton';
 
@@ -36,6 +37,8 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
   const [overview, setOverview] = useState<OverviewData | null>(null);
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
+  const [overviewError, setOverviewError] = useState('');
+  const [requestStatsError, setRequestStatsError] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [showModal, setShowModal] = useState(false);
   const [editingVendor, setEditingVendor] = useState<Vendor | null>(null);
@@ -44,29 +47,42 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const [deleteConfirm, setDeleteConfirm] = useState<Vendor | null>(null);
+  const [deletingVendorId, setDeletingVendorId] = useState<number | null>(null);
+  const [actionError, setActionError] = useState('');
   const [resendingVendorId, setResendingVendorId] = useState<number | null>(null);
   const [emailFeedback, setEmailFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
+  const getRequestErrorMessage = (err: unknown, fallback: string) => {
+    if (err instanceof ApiError && err.status === 401) {
+      return 'Your admin session is no longer valid. Please sign in again.';
+    }
+    return err instanceof Error ? err.message : String(err || fallback);
+  };
+
   const fetchOverview = async () => {
     setLoading(true);
+    setOverviewError('');
     try {
-      const data = await apiFetch<OverviewData>('/api/admin/overview', {}, { retries: 2, delayMs: 500 });
+      const data = await apiFetch<OverviewData>('/api/admin/overview');
       setOverview(data);
     } catch (e) {
       console.error('Failed to fetch overview', e);
+      setOverviewError(getRequestErrorMessage(e, 'Failed to load vendor information.'));
     } finally {
       setLoading(false);
     }
 
+    setRequestStatsError('');
     try {
       const statsRes = await apiFetch<{ success: boolean; stats: { pending: number } }>('/api/admin/vendor-requests-stats', {
-        headers: { Authorization: 'Bearer admin-token' }
+        headers: getAdminAuthHeaders(),
       });
       if (statsRes.success) {
         setPendingCount(statsRes.stats.pending || 0);
       }
     } catch (e) {
       console.error('Failed to fetch request stats', e);
+      setRequestStatsError(getRequestErrorMessage(e, 'Failed to load request counts.'));
     }
   };
 
@@ -91,6 +107,7 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     if (!form.name.trim() || !form.username.trim()) {
       setError('Name and username are required.');
       return;
@@ -134,17 +151,24 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
   };
 
   const handleDelete = async (vendor: Vendor) => {
+    if (deletingVendorId !== null) return;
+    setDeletingVendorId(vendor.id);
+    setActionError('');
     try {
       await apiFetch(`/api/vendors/${vendor.id}`, { method: 'DELETE' });
       setDeleteConfirm(null);
-      fetchOverview();
+      await fetchOverview();
     } catch (err) {
       console.error('Delete failed', err);
+      setActionError(getRequestErrorMessage(err, 'Failed to delete vendor.'));
+    } finally {
+      setDeletingVendorId(null);
     }
   };
 
   const handleResendApprovalEmail = async (vendor: Vendor) => {
     if (!vendor.approved_request_id) return;
+    if (resendingVendorId !== null) return;
     setResendingVendorId(vendor.id);
     setEmailFeedback(null);
     try {
@@ -154,14 +178,14 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
         message: string;
       }>(`/api/admin/vendor-requests/${vendor.approved_request_id}/resend-email`, {
         method: 'PUT',
-        headers: { Authorization: 'Bearer admin-token' },
-      }, { retries: 0 });
+        headers: getAdminAuthHeaders(),
+      }, { retries: 0, timeoutMs: 50_000 });
       setEmailFeedback({
-        type: result.emailStatus === 'sent' ? 'success' : 'error',
+        type: result.success && result.emailStatus === 'sent' ? 'success' : 'error',
         text: result.message,
       });
     } catch (err) {
-      const errorMessage = err instanceof Error ? err.message : String(err);
+      const errorMessage = getRequestErrorMessage(err, 'Failed to resend the approval email.');
       setEmailFeedback({
         type: 'error',
         text: errorMessage.includes('Cannot PUT /api/admin/vendor-requests/') &&
@@ -269,7 +293,7 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
 
       {emailFeedback && (
         <div
-          role="status"
+          role={emailFeedback.type === 'error' ? 'alert' : 'status'}
           className={`rounded-xl border px-4 py-3 text-sm font-medium ${
             emailFeedback.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -279,10 +303,36 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
           {emailFeedback.text}
         </div>
       )}
+      {overviewError && (
+        <div role="alert" className="flex flex-col gap-3 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800 sm:flex-row sm:items-center sm:justify-between">
+          <span>{overviewError}</span>
+          <button
+            type="button"
+            onClick={() => void fetchOverview()}
+            disabled={loading}
+            className="inline-flex items-center gap-2 self-start rounded-lg bg-white px-3 py-2 font-semibold text-rose-700 disabled:opacity-60 sm:self-auto"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
+            Retry
+          </button>
+        </div>
+      )}
+      {requestStatsError && (
+        <p role="alert" className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">
+          {requestStatsError}
+        </p>
+      )}
+      {actionError && (
+        <p role="alert" className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
+          {actionError}
+        </p>
+      )}
 
       {/* Vendor Cards */}
       {loading ? (
         <CardGridSkeleton count={6} />
+      ) : overviewError && !overview ? (
+        null
       ) : filtered.length === 0 ? (
         <motion.div
           initial={{ opacity: 0 }}
@@ -550,7 +600,7 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               className="fixed inset-0 bg-black/40 backdrop-blur-sm z-50"
-              onClick={() => setDeleteConfirm(null)}
+              onClick={() => deletingVendorId === null && setDeleteConfirm(null)}
             />
             <motion.div
               initial={{ opacity: 0, scale: 0.9 }}
@@ -568,18 +618,21 @@ export default function VendorManagement({ onNavigateToRequests }: { onNavigateT
               <p className="text-xs text-amber-600 bg-amber-50 rounded-xl p-3 mb-5">
                 ⚠️ Their {deleteConfirm.customer_count} farmer(s) will become unassigned. No farmer data will be deleted.
               </p>
+              {actionError && <p role="alert" className="mb-4 rounded-lg bg-rose-50 p-3 text-left text-xs text-rose-700">{actionError}</p>}
               <div className="flex gap-3">
                 <button
                   onClick={() => setDeleteConfirm(null)}
+                  disabled={deletingVendorId !== null}
                   className="flex-1 py-2.5 border border-slate-200 rounded-xl text-sm font-semibold text-slate-600 hover:bg-slate-50"
                 >
                   Cancel
                 </button>
                 <button
-                  onClick={() => handleDelete(deleteConfirm)}
-                  className="flex-1 py-2.5 bg-red-500 text-white rounded-xl text-sm font-semibold hover:bg-red-600"
+                  onClick={() => void handleDelete(deleteConfirm)}
+                  disabled={deletingVendorId !== null}
+                  className="flex-1 py-2.5 bg-red-500 text-white rounded-xl text-sm font-semibold hover:bg-red-600 disabled:cursor-wait disabled:opacity-60"
                 >
-                  Delete
+                  {deletingVendorId === deleteConfirm.id ? 'Deleting...' : 'Delete'}
                 </button>
               </div>
             </motion.div>
