@@ -1318,8 +1318,10 @@ async function startServer() {
         return res.status(409).json({ success: false, message: `Username "${request.requested_username}" is already taken. Edit the request first.` });
       }
 
-      // Default password
-      const defaultPassword = `vendor@123`;
+      const defaultPassword = (process.env.VENDOR_DEFAULT_PASSWORD || "").trim();
+      if (!defaultPassword) {
+        return res.status(503).json({ success: false, message: "Vendor default password is not configured." });
+      }
 
       // Create vendor account
       await db.execute({
@@ -1368,8 +1370,8 @@ async function startServer() {
         return res.status(404).json({ success: false, message: "Approved vendor account was not found." });
       }
 
-      const defaultPassword = "vendor@123";
-      const password = vendor.password === defaultPassword ? defaultPassword : undefined;
+      const defaultPassword = (process.env.VENDOR_DEFAULT_PASSWORD || "").trim();
+      const password = defaultPassword && vendor.password === defaultPassword ? defaultPassword : undefined;
       const email = await sendVendorApprovalEmail(request, password);
       return res.json({
         success: email.status === "sent",

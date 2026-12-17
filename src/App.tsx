@@ -975,7 +975,7 @@ export default function App() {
                 </div>
               )}
               {activeView === 'my-reports' && authData.role === 'worker' && <WorkerReport workerId={authData.workerId} vendorId={authData.vendorId} workerName={authData.workerName} />}
-              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} />}
+              {activeView === 'customers' && (authData.role === 'admin' || authData.role === 'vendor') && <Customers vendorId={authData.vendorId} isVendor={authData.role === 'vendor'} readOnly={authData.role === 'admin'} isAdmin={authData.role === 'admin'} />}
               {activeView === 'entries' && authData.role !== 'admin' && <MilkEntries customerId={authData.customerId} vendorId={authData.vendorId} workerId={authData.workerId} workerName={authData.workerName} isAdmin={false} isVendor={authData.role === 'vendor' || authData.role === 'worker'} isWorker={authData.role === 'worker'} defaultRate={authData.defaultRate} initialShift={entryPrefill.shift} initialCustomerId={entryPrefill.customerId} initialDate={entryPrefill.date} autoOpenModal={entryPrefill.autoOpen} onAutoOpenHandled={handleEntryPrefillHandled} />}
               {activeView === 'billing' && (
                 <Billing 
