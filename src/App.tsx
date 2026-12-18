@@ -72,7 +72,7 @@ import { useMissingEntries, MissingEntriesModal, NotificationBell } from './comp
 import Announcements from './components/Announcements';
 import VendorMessagesAdmin from './components/VendorMessagesAdmin';
 
-const CURRENT_APP_VERSION = import.meta.env.VITE_APP_VERSION || '1.0.14';
+const CURRENT_APP_VERSION = import.meta.env.VITE_APP_VERSION || '1.0.13';
 const AVAILABLE_APP_VERSION = import.meta.env.VITE_LATEST_APP_VERSION || CURRENT_APP_VERSION;
 const UPDATE_DISMISSED_KEY = 'dairyflow_update_dismissed';
 
@@ -104,6 +104,7 @@ export default function App() {
   const [settingsReturnView, setSettingsReturnView] = useState(false);
   const [isPageNavigationLoading, setIsPageNavigationLoading] = useState(false);
   const pageNavigationTimer = useRef<number | null>(null);
+  const mobileNavScrollRef = useRef<HTMLDivElement>(null);
   const [entryPrefill, setEntryPrefill] = useState<{
     shift?: 'AM' | 'PM';
     customerId?: string;
@@ -178,6 +179,12 @@ export default function App() {
 
   // Keep `useIsMobile` call unconditional to preserve hook order across renders
   const isMobile = useIsMobile();
+
+  useEffect(() => {
+    if (!isMobile) return;
+    const activeNavItem = mobileNavScrollRef.current?.querySelector<HTMLButtonElement>('[aria-current="page"]');
+    activeNavItem?.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+  }, [activeView, authData.role, isMobile]);
 
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isSplashFadingOut, setIsSplashFadingOut] = useState(false);
@@ -1038,8 +1045,8 @@ export default function App() {
       {isMobile && (
         <nav aria-label="Main navigation" className="fixed inset-x-0 bottom-0 z-[85] border-t border-slate-100 bg-white/98 shadow-[0_-4px_24px_rgba(0,0,0,0.08)] backdrop-blur-xl safe-area-inset-bottom">
           <div
-            className="grid w-full items-stretch"
-            style={{ gridTemplateColumns: `repeat(${navItems.length}, minmax(0, 1fr))` }}
+            ref={mobileNavScrollRef}
+            className="mobile-nav-scroll flex w-full flex-nowrap items-stretch overflow-x-auto overscroll-x-contain scroll-smooth scrollbar-none touch-pan-x"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -1054,7 +1061,7 @@ export default function App() {
                     setSettingsReturnView(false);
                     navigateToView(item.id as View);
                   }}
-                  className={`relative flex min-w-0 flex-col items-center justify-center px-0.5 py-2 transition-all ${
+                  className={`relative flex w-max min-w-[76px] shrink-0 flex-col items-center justify-center px-3 py-2 transition-all ${
                     isActive ? 'text-emerald-600' : 'text-slate-400'
                   }`}
                 >
@@ -1066,11 +1073,11 @@ export default function App() {
                     />
                   )}
                   <Icon
-                    size={isActive ? 21 : 18}
+                    size={20}
                     className="relative z-10 transition-all duration-200"
                     strokeWidth={isActive ? 2.5 : 2}
                   />
-                  <span className={`mobile-nav-label relative z-10 mt-1 min-h-5 max-w-full break-words px-0.5 text-center text-[9px] font-bold leading-tight ${
+                  <span className={`mobile-nav-label relative z-10 mt-1 min-h-5 whitespace-nowrap px-0.5 text-center text-[9px] font-bold leading-tight ${
                     isActive ? 'text-emerald-600' : 'text-slate-400'
                   }`}>{item.label}</span>
                 </button>

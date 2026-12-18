@@ -97,6 +97,10 @@
   display: none;
 }
 
+.mobile-nav-scroll {
+  -webkit-overflow-scrolling: touch;
+}
+
 /* ── Mobile Table → Card Utility ─────────────────────────────── */
 /* Wrapper: makes table horizontally scrollable on mobile */
 .table-scroll-wrapper {
