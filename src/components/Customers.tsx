@@ -14,7 +14,6 @@ interface CustomersProps {
   vendorId?: string;
   isVendor?: boolean;
   readOnly?: boolean;
-  isAdmin?: boolean;
 }
 
 const getAuthHeaders = (): Record<string, string> => {
@@ -33,7 +32,7 @@ function CustomerStatusBadge({ customer }: { customer: Customer }) {
   return <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-1 text-[9px] font-black uppercase tracking-wide text-emerald-700">{t('activeStatus')}</span>;
 }
 
-export default function Customers({ vendorId, isVendor, readOnly = false, isAdmin = false }: CustomersProps) {
+export default function Customers({ vendorId, isVendor, readOnly = false }: CustomersProps) {
   const { t } = useTranslation();
   const { confirm, showAlert, dialog } = useAppDialog();
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -303,7 +302,7 @@ export default function Customers({ vendorId, isVendor, readOnly = false, isAdmi
           )}
         </div>
           )}
-          {(!readOnly || isAdmin) && (
+          {!readOnly && (
         <>
           <div className="grid min-w-0 grid-cols-3 gap-2 sm:gap-3">
             {([

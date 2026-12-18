@@ -4230,7 +4230,7 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Invalid billing period" });
       }
       const access = await getBillAdjustmentAccess(req, req.params.customerId);
-      if ("error" in access) {
+      if ("error" in access && access.error) {
         return res.status(access.error.status).json({ success: false, message: access.error.message });
       }
       const result = await db.execute({
@@ -4255,7 +4255,7 @@ async function startServer() {
         return res.status(400).json({ success: false, message: "Invalid billing period" });
       }
       const access = await getBillAdjustmentAccess(req, req.params.customerId);
-      if ("error" in access) {
+      if ("error" in access && access.error) {
         return res.status(access.error.status).json({ success: false, message: access.error.message });
       }
 
