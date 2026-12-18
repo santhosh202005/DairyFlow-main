@@ -72,7 +72,7 @@ import { useMissingEntries, MissingEntriesModal, NotificationBell } from './comp
 import Announcements from './components/Announcements';
 import VendorMessagesAdmin from './components/VendorMessagesAdmin';
 
-const CURRENT_APP_VERSION = import.meta.env.VITE_APP_VERSION || '1.0.13';
+const CURRENT_APP_VERSION = import.meta.env.VITE_APP_VERSION || '1.0.14';
 const AVAILABLE_APP_VERSION = import.meta.env.VITE_LATEST_APP_VERSION || CURRENT_APP_VERSION;
 const UPDATE_DISMISSED_KEY = 'dairyflow_update_dismissed';
 
